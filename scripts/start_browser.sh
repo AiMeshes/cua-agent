@@ -41,12 +41,17 @@ if [ -n "${http_proxy:-}" ] && printf '%s' "$http_proxy" | grep -q '@'; then
   PROXY_ARG=(--proxy-server="http://127.0.0.1:${LOCAL_PROXY_PORT}")
 fi
 
+# 清理上次异常退出/实例重启后残留的 profile 锁（CDP 未运行才会走到这里）
+PROFILE_DIR=/tmp/cua-chrome-profile
+mkdir -p "$PROFILE_DIR"
+rm -f "$PROFILE_DIR"/SingletonLock "$PROFILE_DIR"/SingletonCookie "$PROFILE_DIR"/SingletonSocket 2>/dev/null || true
+
 echo "🚀 启动 Chromium: $CHROME (CDP 端口 $PORT)"
 nohup "$CHROME" \
   --headless=new --no-sandbox --disable-dev-shm-usage --disable-gpu \
   --remote-debugging-address=127.0.0.1 --remote-debugging-port="${PORT}" \
   "${PROXY_ARG[@]}" \
-  --user-data-dir=/tmp/cua-chrome-profile about:blank >/tmp/cua-chrome.log 2>&1 &
+  --user-data-dir="$PROFILE_DIR" about:blank >/tmp/cua-chrome.log 2>&1 &
 
 for i in $(seq 1 30); do
   if curl -s --max-time 2 "http://127.0.0.1:${PORT}/json/version" >/dev/null 2>&1; then

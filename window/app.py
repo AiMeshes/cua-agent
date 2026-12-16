@@ -28,7 +28,7 @@ def enable_dpi_awareness():
 class App:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("CUA Windows 客户端")
+        self.root.title("agent 客户端")
         self.root.geometry("1080x760")
         self.root.minsize(900, 640)
         self.queue = queue.Queue()
@@ -46,9 +46,11 @@ class App:
         top = ttk.Frame(self.root, padding=12)
         top.pack(fill="x")
 
-        ttk.Label(top, text="任务").grid(row=0, column=0, sticky="nw")
+        ttk.Label(top, text="任务（Enter 执行）").grid(row=0, column=0, sticky="nw", pady=4)
         self.task_text = tk.Text(top, height=3, wrap="word", font=("Microsoft YaHei UI", 10))
         self.task_text.grid(row=0, column=1, columnspan=5, sticky="ew", padx=8)
+        self.task_text.bind("<Return>", self._on_task_enter)
+        self.task_text.bind("<Shift-Return>", self._on_task_newline)
         top.columnconfigure(1, weight=1)
 
         ttk.Label(top, text="沙箱").grid(row=1, column=0, sticky="w", pady=(8, 0))
@@ -203,12 +205,14 @@ class App:
         gui = bool(self.gui_var.get())
         steps = int(self.steps_var.get() or 30)
         use_memory = bool(self.memory_var.get())
+        self.task_text.delete("1.0", "end")
         self.stop_event.clear()
-        self._clear_log()
         self.ctx_var.set("上下文: -")
         self._set_running(True)
+        # 日志只追加、不清空：任务开始后继续滚动显示
+        self._log("")
         self._log("=== 新任务 ===")
-        self._log(task)
+        self._log("输入：" + task)
         if use_memory:
             self._log("[memory] 已启用历史记忆")
         self.worker = threading.Thread(
@@ -217,6 +221,14 @@ class App:
             daemon=True,
         )
         self.worker.start()
+
+    def _on_task_enter(self, _event=None):
+        self.start()
+        return "break"
+
+    def _on_task_newline(self, _event=None):
+        self.task_text.insert("insert", "\n")
+        return "break"
 
     def stop(self):
         self.stop_event.set()

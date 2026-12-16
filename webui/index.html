@@ -110,7 +110,7 @@
       <input id="website" placeholder="https://example.com" value="https://example.com">
     </div>
     <div class="field">
-      <label for="task">任务描述</label>
+      <label for="task">任务描述 <span style="font-weight:400;color:#6f82a6">（Enter 开始执行，Shift+Enter 换行）</span></label>
       <textarea id="task" placeholder="例如：打开页面，告诉我在售商品中价格最低的一项是什么？"></textarea>
     </div>
     <button class="btn" id="runBtn" onclick="startRun()">开始执行</button>
@@ -119,6 +119,7 @@
       <button class="chip" onclick="useExample(1)">示例：数据查询</button>
     </div>
     <div class="hint">
+      输入框按 Enter 直接开始执行并清空输入，本次输入会追加到下方日志。<br>
       任务在本实例的 headless Chromium 中执行，一次只跑一个任务，其余自动排队。<br>
       模型通过 OpenCode Go 调用，产生用量计入对应套餐。
     </div>
@@ -176,16 +177,28 @@ function setStatus(state, text) {
   $("statusText").textContent = text;
 }
 
+let logLineCount = 0;
+
 function appendLog(line) {
   const log = $("log");
-  log.textContent += line + "\n";
-  const lines = log.textContent.split("\n");
-  if (lines.length > 4000) log.textContent = lines.slice(-2500).join("\n");
+  // 只追加文本节点，不清空、不重渲染整个日志区
+  log.appendChild(document.createTextNode(line + "\n"));
+  logLineCount++;
+  if (logLineCount > 5000) {
+    const text = log.textContent;
+    const cut = text.indexOf("\n", Math.floor(text.length * 0.3));
+    log.textContent = cut >= 0 ? text.slice(cut + 1) : text;
+    logLineCount = log.textContent.split("\n").length - 1;
+  }
   if ($("autoScroll").checked) log.scrollTop = log.scrollHeight;
-  $("logCount").textContent = lines.length - 1 + " 行";
+  $("logCount").textContent = logLineCount + " 行";
 }
 
-function clearLog() { $("log").textContent = ""; $("logCount").textContent = ""; }
+function clearLog() {
+  $("log").textContent = "";
+  logLineCount = 0;
+  $("logCount").textContent = "";
+}
 
 function resetUI() {
   done = false;
@@ -193,7 +206,7 @@ function resetUI() {
   $("answer").textContent = "正在执行，请稍候…";
   $("answer").classList.add("empty");
   $("elapsed").textContent = "0s";
-  clearLog();
+  // 日志不清空：新任务继续追加并滚动
   $("preview").innerHTML = '<div class="ph">运行开始后自动刷新当前页面截图</div>';
   $("runBtn").disabled = true;
 }
@@ -213,6 +226,11 @@ async function startRun() {
     const j = await r.json();
     if (!r.ok) throw new Error(j.error || "提交失败");
     runId = j.run_id;
+    $("task").value = "";
+    appendLog("");
+    appendLog("=== 新任务 ===");
+    appendLog("输入：" + task);
+    appendLog("网址：" + website);
     $("runIdMeta").textContent = "run " + runId;
     startedAt = Date.now();
     tick = setInterval(() => {
@@ -277,6 +295,14 @@ function refreshShot(force) {
   probe.onerror = () => { if (force) box.innerHTML = '<div class="ph">暂未生成截图</div>'; };
   probe.src = url;
 }
+
+// 任务输入框：Enter 触发“开始执行”，Shift+Enter 换行；忽略中文输入法组合态的回车
+$("task").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+    e.preventDefault();
+    if (!$("runBtn").disabled) startRun();
+  }
+});
 </script>
 </body>
 </html>
