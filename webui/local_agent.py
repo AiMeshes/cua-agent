@@ -1,0 +1,880 @@
+"""Local CodeAct agent for the web console, running inside the SCNet notebook container.
+
+Tools (all execute locally in this container):
+- bash shell (cwd = per-job sandbox) and sandboxed file operations;
+- headless Chromium via Playwright connect_over_cdp (127.0.0.1:9222).
+
+The model replies with ```python code blocks executed in a single persistent
+worker thread (Playwright sync objects are thread-affine), with tool functions
+injected into a persistent namespace.
+"""
+import ast
+import io
+import json
+import os
+import queue as _queue
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+import traceback
+from urllib.request import urlopen
+
+BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CDP_URL = "http://127.0.0.1:9222"
+_RE_CODE_BLOCK = re.compile(
+    r"```(?:python|py)?[ \t]*\n(.*?)```", re.DOTALL | re.IGNORECASE
+)
+
+
+def extract_code_block(text):
+    if not text:
+        return None
+    m = _RE_CODE_BLOCK.search(text)
+    if not m:
+        return None
+    code = m.group(1)
+    return code if code.strip() else None
+
+
+def looks_like_tool_markup(text):
+    """Detect leaked native tool-call markup (e.g. DeepSeek DSML/XML) in content."""
+    if not text:
+        return False
+    low = text.lower()
+    return (
+        "dsml" in low
+        or "<|tool" in low
+        or "invoke name=" in low
+        or '"tool_calls"' in low
+    )
+
+
+_RE_DSML_INVOKE = re.compile(
+    r"<[｜|]\s*DSML\s*[｜|]\s*invoke\s+name=\"([^\"]+)\"\s*>(.*?)</[｜|]\s*DSML\s*[｜|]\s*invoke\s*>",
+    re.DOTALL | re.IGNORECASE,
+)
+_RE_DSML_PARAM = re.compile(
+    r"<[｜|]\s*DSML\s*[｜|]\s*parameter\s+name=\"([^\"]+)\"[^>]*>(.*?)</[｜|]\s*DSML\s*[｜|]\s*parameter\s*>",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def parse_dsml_tool_calls(text):
+    """Parse leaked DSML tool-call markup into [{name, arguments}] (best effort)."""
+    calls = []
+    for m in _RE_DSML_INVOKE.finditer(text or ""):
+        name = m.group(1).strip()
+        body = m.group(2)
+        args = {}
+        for pm in _RE_DSML_PARAM.finditer(body):
+            key = pm.group(1).strip()
+            val = pm.group(2).strip()
+            try:
+                val = json.loads(val)
+            except Exception:
+                pass
+            args[key] = val
+        calls.append({"name": name, "arguments": args})
+    return calls
+
+
+def dsml_calls_to_code(calls):
+    """Convert parsed DSML calls into equivalent Python statements."""
+    lines = []
+    for c in calls:
+        parts = []
+        for k, v in (c.get("arguments") or {}).items():
+            if isinstance(k, str) and k.isidentifier():
+                parts.append(f"{k}={v!r}")
+        lines.append(f"{c['name']}({', '.join(parts)})")
+    return "\n".join(lines)
+
+
+def estimate_tokens_text(text):
+    if not text:
+        return 0
+    ascii_chars = sum(1 for c in text if ord(c) < 128)
+    other = len(text) - ascii_chars
+    return int(ascii_chars / 4) + int(other * 0.9) + 1
+
+
+class _Finished(Exception):
+    def __init__(self, answer):
+        super().__init__("finished")
+        self.answer = str(answer)
+
+
+class _Stop(Exception):
+    pass
+
+
+class LocalSandbox:
+    """Bash + file sandbox rooted at a per-job directory inside the container."""
+
+    def __init__(self, root):
+        self.root = os.path.abspath(root)
+        os.makedirs(self.root, exist_ok=True)
+        for sub in ("screenshots", ".tmp", "downloads"):
+            os.makedirs(os.path.join(self.root, sub), exist_ok=True)
+
+    def resolve(self, path):
+        p = (path or ".").strip()
+        if not os.path.isabs(p):
+            p = os.path.join(self.root, p)
+        p = os.path.abspath(p)
+        try:
+            inside = os.path.commonpath(
+                [os.path.normcase(self.root), os.path.normcase(p)]
+            ) == os.path.normcase(self.root)
+        except ValueError:
+            inside = False
+        if not inside:
+            raise PermissionError(f"路径越界：{path!r} 不在沙箱目录 {self.root} 内")
+        return p
+
+    def rel(self, path):
+        return os.path.relpath(path, self.root)
+
+    def env(self):
+        env = os.environ.copy()
+        env["HOME"] = self.root
+        env["TMPDIR"] = os.path.join(self.root, ".tmp")
+        env["PYTHONUNBUFFERED"] = "1"
+        return env
+
+    @staticmethod
+    def _kill(proc):
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    def run_bash(self, command, timeout=60, stop_event=None):
+        timeout = max(1, min(int(timeout or 60), 300))
+        started = time.time()
+        timed_out = False
+        stopped = False
+        proc = subprocess.Popen(
+            ["bash", "-c", command],
+            cwd=self.root,
+            env=self.env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            start_new_session=True,
+        )
+        chunks = []
+        done = threading.Event()
+
+        def reader():
+            try:
+                for line in proc.stdout:
+                    chunks.append(line)
+            except Exception:
+                pass
+            finally:
+                done.set()
+
+        threading.Thread(target=reader, daemon=True).start()
+        while not done.wait(0.15):
+            if stop_event is not None and stop_event.is_set():
+                stopped = True
+                self._kill(proc)
+                break
+            if time.time() - started > timeout:
+                timed_out = True
+                self._kill(proc)
+                break
+        done.wait(3)
+        try:
+            rc = proc.wait(timeout=3)
+        except Exception:
+            rc = -1
+        out = "".join(chunks)
+        if timed_out:
+            out += f"\n[timeout] 命令超过 {timeout}s，已终止"
+        if stopped:
+            out += "\n[stopped] 用户请求停止，已终止命令"
+        return {
+            "exit_code": rc,
+            "output": out[-20000:],
+            "timed_out": timed_out,
+            "stopped": stopped,
+            "elapsed": round(time.time() - started, 2),
+        }
+
+    # ---- file helpers ---------------------------------------------
+    def list_dir(self, path=".", limit=200):
+        target = self.resolve(path)
+        if not os.path.isdir(target):
+            raise FileNotFoundError(f"不是目录：{path}")
+        items = []
+        for name in sorted(os.listdir(target))[:limit]:
+            full = os.path.join(target, name)
+            try:
+                st = os.stat(full)
+                items.append({
+                    "name": name,
+                    "type": "dir" if os.path.isdir(full) else "file",
+                    "size": st.st_size if os.path.isfile(full) else None,
+                })
+            except OSError:
+                continue
+        return items
+
+    def read_file(self, path, max_chars=20000):
+        target = self.resolve(path)
+        if not os.path.isfile(target):
+            raise FileNotFoundError(f"文件不存在：{path}")
+        with open(target, "rb") as f:
+            raw = f.read(max_chars * 4 + 4)
+        text = raw.decode("utf-8", errors="replace")
+        if len(text) > max_chars:
+            text = text[:max_chars] + "\n...[截断]"
+        return text
+
+    def write_file(self, path, content, append=False):
+        target = self.resolve(path)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "a" if append else "w", encoding="utf-8") as f:
+            f.write(content)
+        return self.rel(target)
+
+    def make_dir(self, path):
+        target = self.resolve(path)
+        os.makedirs(target, exist_ok=True)
+        return self.rel(target)
+
+    def delete_path(self, path):
+        target = self.resolve(path)
+        if os.path.normcase(target) == os.path.normcase(self.root):
+            raise PermissionError("不允许删除沙箱根目录")
+        if os.path.isdir(target):
+            import shutil
+
+            shutil.rmtree(target)
+        elif os.path.exists(target):
+            os.remove(target)
+        return self.rel(target)
+
+
+class BrowserSession:
+    """Headless Chromium via the container's Playwright CDP endpoint.
+
+    Must be created/used from a single thread (the CodeAct worker thread).
+    """
+
+    def __init__(self, sandbox, cdp_url=CDP_URL):
+        self.sandbox = sandbox
+        self.cdp_url = cdp_url
+        self.wc = None
+        self.p = self.browser = self.context = self.page = self.client = None
+
+    def _load_wc(self):
+        if self.wc is None:
+            agent_dir = os.path.join(BASE, "src", "agent")
+            if agent_dir not in sys.path:
+                sys.path.insert(0, agent_dir)
+            import importlib
+
+            self.wc = importlib.import_module("web_controller")
+        return self.wc
+
+    @property
+    def has_page(self):
+        try:
+            return self.page is not None and not self.page.is_closed()
+        except Exception:
+            return False
+
+    def ensure(self, url=None):
+        wc = self._load_wc()
+        if not self.has_page:
+            if self.p is None or self.browser is None:
+                self.p, self.browser, self.context = wc.init_playwright_context(self.cdp_url)
+                if self.browser is None:
+                    raise RuntimeError("无法连接本地 Chromium CDP(9222)")
+            self.page = wc.open_page(
+                self.p, self.browser, self.context, self.cdp_url, url or "about:blank"
+            )
+            self.client = self.page.context.new_cdp_session(self.page)
+        elif url:
+            self.page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            self.page.wait_for_timeout(1500)
+        return self.page
+
+    def screenshot_to(self, path):
+        try:
+            if not self.has_page:
+                return False
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            return bool(
+                self.wc.save_screenshot(
+                    self.page, path, timeout_ms=10000, client=self.client
+                )
+            )
+        except Exception:
+            return False
+
+    def close(self):
+        try:
+            if self.p is not None:
+                self.p.stop()
+        except Exception:
+            pass
+
+
+class _CodeRunner:
+    """Single persistent thread that executes CodeAct blocks (thread-affine for Playwright)."""
+
+    def __init__(self, ns, before_block=None):
+        self.ns = ns
+        self.before_block = before_block
+        self.q = _queue.Queue()
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def _loop(self):
+        while True:
+            item = self.q.get()
+            if item is None:
+                return
+            if item[0] == "fn":
+                _, fn, args, kwargs, done = item
+                try:
+                    fn(*args, **kwargs)
+                except Exception:
+                    pass
+                done.set()
+                continue
+            _, code, done, result = item
+            if self.before_block is not None:
+                try:
+                    self.before_block()
+                except Exception:
+                    pass
+            buf = io.StringIO()
+
+            def _print(*args, sep=" ", end="\n", file=None, flush=False):
+                if file is None:
+                    buf.write(sep.join(str(a) for a in args) + end)
+
+            try:
+                tree = ast.parse(code, "<codeact>", "exec")
+                last_expr = None
+                if tree.body and isinstance(tree.body[-1], ast.Expr):
+                    last_expr = ast.Expression(tree.body[-1].value)
+                    tree.body = tree.body[:-1]
+                self.ns["print"] = _print
+                if tree.body:
+                    exec(compile(tree, "<codeact>", "exec"), self.ns)
+                if last_expr is not None:
+                    value = eval(compile(last_expr, "<codeact_expr>", "eval"), self.ns)
+                    if value is not None:
+                        _print(repr(value))
+                result["kind"] = "ok"
+                result["output"] = (buf.getvalue() or "(无输出)")[-8000:]
+            except _Finished as f:
+                result["kind"] = "finished"
+                result["answer"] = f.answer
+            except _Stop:
+                result["kind"] = "stopped"
+            except Exception:
+                result["kind"] = "ok"
+                result["output"] = (
+                    buf.getvalue() + "\n" + traceback.format_exc()
+                )[-8000:]
+            finally:
+                done.set()
+
+    def run(self, code, timeout=120):
+        done = threading.Event()
+        result = {}
+        self.q.put(("code", code, done, result))
+        if not done.wait(timeout):
+            return {"kind": "timeout"}
+        return result
+
+    def submit(self, fn, *args, **kwargs):
+        done = threading.Event()
+        self.q.put(("fn", fn, args, kwargs, done))
+        return done
+
+    def stop(self):
+        self.q.put(None)
+
+
+class LocalCodeActAgent:
+    def __init__(self, cfg, task, website, sandbox_root, outdir, task_id,
+                 on_log=None, stop_event=None, max_steps=30):
+        self.cfg = cfg
+        self.task = task
+        self.website = (website or "").strip()
+        self.task_id = task_id
+        self.outdir = outdir
+        self.on_log = on_log or (lambda m: None)
+        self.stop_event = stop_event
+        self.max_steps = max_steps
+        self.model = cfg.get("api_model")
+        try:
+            self.context_limit = int(cfg.get("context_limit") or 128000)
+        except (TypeError, ValueError):
+            self.context_limit = 128000
+        self.sandbox = LocalSandbox(sandbox_root)
+        self.browser = BrowserSession(self.sandbox)
+        self.actions = []
+        self.stats = {
+            "steps": 0, "model_calls": 0,
+            "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
+        }
+        self._step_now = 0
+        self._traj_dir = os.path.join(outdir, f"0_{task_id}", "trajectory")
+        os.makedirs(self._traj_dir, exist_ok=True)
+
+        from openai import OpenAI
+
+        session = "ses_web_" + os.urandom(8).hex()
+        self.client = OpenAI(
+            base_url=cfg["api_base"],
+            api_key=cfg["api_key"],
+            timeout=180.0,
+            max_retries=1,
+            default_headers={
+                "User-Agent": "cua-web-local/1.0",
+                "x-opencode-session": session,
+            },
+        )
+
+    # ---- prompt ---------------------------------------------------
+    def _system_prompt(self):
+        return (
+            "你是运行在 SCNet Notebook（Linux 容器）内的本地 CUA 智能体，"
+            "通过输出 Python 代码块（CodeAct）调用本地工具完成任务。\n"
+            f"沙箱工作目录：{self.sandbox.root}\n"
+            f"起始网址：{self.website or '（未提供）'}\n\n"
+            "## 执行方式：CodeAct\n"
+            "- 你不是通过 JSON/XML 工具调用行动，而是输出一段可执行的 Python 代码（放在 ```python 代码块里）。\n"
+            "- 每次回复用 ```python ... ``` 输出要执行的代码；代码在持久化 Python 会话中运行，变量跨轮保留。\n"
+            "- 严禁输出 DSML、<｜tool▁calls｜>、<invoke>、JSON tool_calls 等工具调用标记。\n"
+            "- stdout 与最后一个表达式的值会作为“执行结果”返回。\n"
+            "- 示例：\n"
+            "  ```python\n"
+            "  write_file('a.txt', 'hello')\n"
+            "  print(read_file('a.txt'))\n"
+            "  finished('hello')\n"
+            "  ```\n"
+            "- 可用函数（已注入，无需 import）：\n"
+            "  run_bash(command, timeout=60) -> dict   # 在沙箱目录用 bash 执行命令，返回 {exit_code, output, timed_out}\n"
+            "  list_dir(path='.') -> list ; read_file(path, max_chars=20000) -> str\n"
+            "  write_file(path, content, append=False) -> str ; make_dir(path) -> str ; delete_path(path) -> str\n"
+            "  browser_open(url) -> dict   # 用本地 headless Chromium 打开网址\n"
+            "  browser_text(max_chars=15000) -> str   # 当前页面正文\n"
+            "  browser_elements(max_elems=50) -> str  # 当前页面可交互元素清单（带 element_id）\n"
+            "  browser_click_text(text) ; browser_click(element_id, action='click') ; browser_fill(element_id, text, submit=False)\n"
+            "  browser_press_key(key) ; browser_back() ; browser_wait(seconds=2) ; browser_table() -> str ; browser_screenshot() -> dict\n"
+            "  finished(answer)   # 提交最终答案并立即结束任务\n"
+            "- 规则：文件相对路径相对沙箱目录；不要修改沙箱外的系统文件；不要输出秘密信息。\n"
+            "- 可以在代码里使用循环、条件、标准库，一次调用多个工具并处理结果；输出保持精简（print）。\n"
+            "- 完成时务必调用 finished(answer='...')。\n"
+            "\n## 运行信息\n"
+            f"- 当前模型：{self.model}\n"
+            f"- 模型服务：OpenCode Go 网关（{self.cfg.get('api_base')}）\n"
+            f"- 当前时间：{time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+        )
+
+    # ---- namespace ------------------------------------------------
+    def _check_stop(self):
+        if self.stop_event is not None and self.stop_event.is_set():
+            raise _Stop()
+
+    def _make_namespace(self):
+        sb = self.sandbox
+        br = self.browser
+        agent = self
+
+        def rec(name, detail):
+            agent.actions.append(f"{name}({str(detail)[:100]})")
+
+        def run_bash(command, timeout=60):
+            self._check_stop()
+            rec("run_bash", command)
+            return sb.run_bash(command, timeout=timeout, stop_event=self.stop_event)
+
+        def list_dir(path="."):
+            self._check_stop()
+            return sb.list_dir(path)
+
+        def read_file(path, max_chars=20000):
+            self._check_stop()
+            return sb.read_file(path, max_chars=max_chars)
+
+        def write_file(path, content, append=False):
+            self._check_stop()
+            rec("write_file", path)
+            return sb.write_file(path, content, append=append)
+
+        def make_dir(path):
+            self._check_stop()
+            return sb.make_dir(path)
+
+        def delete_path(path):
+            self._check_stop()
+            return sb.delete_path(path)
+
+        def browser_open(url):
+            self._check_stop()
+            rec("browser_open", url)
+            page = br.ensure(url)
+            try:
+                title = page.title()
+            except Exception:
+                title = ""
+            return {"url": page.url, "title": title}
+
+        def browser_text(max_chars=15000):
+            self._check_stop()
+            page = br.ensure()
+            head = []
+            try:
+                head.append("TITLE: " + (page.title() or ""))
+            except Exception:
+                pass
+            try:
+                hs = page.eval_on_selector_all(
+                    "h1,h2,h3", "els => els.map(e => (e.innerText || '').trim()).filter(Boolean)"
+                )
+                if hs:
+                    head.append("HEADINGS: " + " | ".join(hs[:10]))
+            except Exception:
+                pass
+            body = page.inner_text("body") or ""
+            text = ("\n".join(head) + "\n\n" + body) if head else body
+            return text[:max_chars]
+
+        def browser_elements(max_elems=50):
+            self._check_stop()
+            page = br.ensure()
+            elems = br.wc.get_interactive_elements(page, max_elems=max_elems)
+            return br.wc.format_elements(elems)
+
+        def browser_click_text(text):
+            self._check_stop()
+            page = br.ensure()
+            _, _, ok = br.wc.click_text(page, br.client, text)
+            rec("browser_click_text", text)
+            return {"clicked": bool(ok)}
+
+        def browser_click(element_id, action="click"):
+            self._check_stop()
+            page = br.ensure()
+            elems = br.wc.get_interactive_elements(page, max_elems=50)
+            br.wc.click_element_by_id(page, br.client, elems, element_id, action)
+            rec("browser_click", element_id)
+            return {"ok": True}
+
+        def browser_fill(element_id, text, submit=False):
+            self._check_stop()
+            page = br.ensure()
+            elems = br.wc.get_interactive_elements(page, max_elems=50)
+            br.wc.fill_input_by_id(page, br.client, elems, element_id, str(text), bool(submit))
+            rec("browser_fill", f"{element_id}:{str(text)[:40]}")
+            return {"ok": True}
+
+        def browser_press_key(key):
+            self._check_stop()
+            page = br.ensure()
+            br.wc.press_key(page, br.client, key)
+            return {"ok": True}
+
+        def browser_back():
+            self._check_stop()
+            page = br.ensure()
+            try:
+                page.go_back(wait_until="domcontentloaded", timeout=30000)
+                page.wait_for_timeout(1500)
+            except Exception as e:  # noqa: BLE001
+                return {"ok": False, "error": str(e)}
+            return {"ok": True, "url": page.url}
+
+        def browser_wait(seconds=2):
+            self._check_stop()
+            page = br.ensure()
+            try:
+                sec = max(0.0, min(float(seconds), 30.0))
+            except Exception:
+                sec = 2.0
+            page.wait_for_timeout(int(sec * 1000))
+            return {"ok": True}
+
+        def browser_table():
+            self._check_stop()
+            page = br.ensure()
+            return br.wc.get_table_digest(page)
+
+        def browser_screenshot():
+            self._check_stop()
+            page = br.ensure()
+            name = time.strftime("shot_%H%M%S") + f"_{int(time.time() * 1000) % 1000}.png"
+            path = os.path.join(sb.root, "screenshots", name)
+            ok = br.wc.save_screenshot(page, path, timeout_ms=10000, client=br.client)
+            return {"ok": bool(ok), "path": os.path.relpath(path, sb.root)}
+
+        def finished(answer=""):
+            raise _Finished(answer)
+
+        ns = {"__name__": "__codeact__"}
+        ns.update({
+            "run_bash": run_bash,
+            "list_dir": list_dir,
+            "read_file": read_file,
+            "write_file": write_file,
+            "make_dir": make_dir,
+            "delete_path": delete_path,
+            "browser_open": browser_open,
+            "browser_text": browser_text,
+            "browser_elements": browser_elements,
+            "browser_click_text": browser_click_text,
+            "browser_click": browser_click,
+            "browser_fill": browser_fill,
+            "browser_press_key": browser_press_key,
+            "browser_back": browser_back,
+            "browser_wait": browser_wait,
+            "browser_table": browser_table,
+            "browser_screenshot": browser_screenshot,
+            "finished": finished,
+        })
+        return ns
+
+    # ---- context guard --------------------------------------------
+    def _trim_if_needed(self, messages):
+        threshold = int(self.context_limit * 0.75)
+
+        def est():
+            total = 0
+            for m in messages:
+                total += estimate_tokens_text(str(m.get("content") or ""))
+                if isinstance(m.get("content"), list):
+                    total += 1500
+            return total
+
+        if est() <= threshold:
+            return messages
+        for m in messages[2:]:
+            c = m.get("content")
+            if isinstance(c, str) and len(c) > 4000:
+                m["content"] = c[:4000] + "\n...[已截断以控制上下文]"
+        self.on_log(f"[local-agent] 上下文超过阈值，已截断较早输出（≈{est()} tokens）")
+        return messages
+
+    # ---- run ------------------------------------------------------
+    def _before_block(self):
+        """Called in the CodeAct worker thread before each block (auto screenshot)."""
+        try:
+            if self.browser.has_page:
+                path = os.path.join(self._traj_dir, f"{self._step_now - 1}.png")
+                self.browser.screenshot_to(path)
+        except Exception:
+            pass
+
+    def _final_shot(self):
+        """Save a final screenshot if a browser page is open (runs in worker thread)."""
+        try:
+            if self.browser.has_page:
+                self.browser.screenshot_to(
+                    os.path.join(self._traj_dir, f"{self._step_now}.png")
+                )
+        except Exception:
+            pass
+
+    def _save_result(self, answer, status):
+        result_dir = os.path.join(self.outdir, f"0_{self.task_id}")
+        os.makedirs(result_dir, exist_ok=True)
+        rj = {
+            "task_idx": 0,
+            "task_id": self.task_id,
+            "task": self.task,
+            "website": self.website,
+            "status": status,
+            "reference_length": self.max_steps,
+            "predict_length": self.stats["steps"],
+            "agent_answer": answer,
+            "final_result_response": "",
+            "actions": self.actions,
+            "thoughts": [],
+            "history_resps": [],
+            "urls": [],
+            "stats": self.stats,
+        }
+        with open(os.path.join(result_dir, "result.json"), "w", encoding="utf-8") as f:
+            json.dump(rj, f, ensure_ascii=False, indent=4)
+
+    def run(self):
+        self.on_log(f"[local-agent] 沙箱: {self.sandbox.root}")
+        self.on_log(f"[local-agent] 模型: {self.model} | 执行模式: codeact | 浏览器: 本地 Chromium CDP")
+        messages = [
+            {"role": "system", "content": self._system_prompt()},
+            {"role": "user", "content": self.task},
+        ]
+        ns = self._make_namespace()
+        runner = _CodeRunner(ns, before_block=self._before_block)
+        started = time.time()
+        answer = ""
+        status = "SUCCESS"
+        malformed = 0
+        try:
+            for step in range(1, self.max_steps + 1):
+                self._step_now = step
+                if self.stop_event is not None and self.stop_event.is_set():
+                    answer, status = "已停止", "FAILED"
+                    break
+                if time.time() - started > 15 * 60:
+                    answer, status = "超时：任务超过 15 分钟", "FAILED"
+                    break
+                messages = self._trim_if_needed(messages)
+                self.on_log(f"[local-agent] 第 {step} 步：调用模型…")
+                try:
+                    resp = self.client.chat.completions.create(
+                        model=self.model,
+                        messages=messages,
+                        temperature=0.3,
+                        max_tokens=4096,
+                    )
+                except Exception as e:  # noqa: BLE001
+                    self.on_log(f"[local-agent] 模型调用失败: {e}")
+                    answer, status = f"模型调用失败: {e}", "FAILED"
+                    break
+                self.stats["model_calls"] += 1
+                self.stats["steps"] = step
+                u = getattr(resp, "usage", None)
+                if u is not None:
+                    self.stats["prompt_tokens"] += int(getattr(u, "prompt_tokens", 0) or 0)
+                    self.stats["completion_tokens"] += int(getattr(u, "completion_tokens", 0) or 0)
+                    self.stats["total_tokens"] += int(getattr(u, "total_tokens", 0) or 0)
+                if self.stop_event is not None and self.stop_event.is_set():
+                    answer, status = "已停止", "FAILED"
+                    break
+                msg = resp.choices[0].message
+                content = (msg.content or "").strip()
+                code = extract_code_block(content)
+                if code is None and content and looks_like_tool_markup(content):
+                    calls = parse_dsml_tool_calls(content)
+                    if calls:
+                        self.on_log(
+                            "[codeact] 将 DSML 工具调用转为代码执行: "
+                            + ", ".join(c["name"] for c in calls)
+                        )
+                        code = dsml_calls_to_code(calls)
+                if code is None:
+                    if content and looks_like_tool_markup(content):
+                        malformed += 1
+                        self.on_log("[local-agent] 模型输出了工具调用标记而非 python 代码块，要求改写")
+                        messages.append({"role": "assistant", "content": content})
+                        messages.append({
+                            "role": "user",
+                            "content": (
+                                "请不要输出 DSML/XML/JSON 工具调用标记。用 ```python ... ``` "
+                                "代码块写 Python 代码，直接调用已注入的函数（如 write_file(...)、"
+                                "read_file(...)、run_bash(...)、finished(...)）。"
+                            ),
+                        })
+                        if malformed >= 4:
+                            answer, status = "模型多次未按要求输出 Python 代码块", "FAILED"
+                            break
+                        continue
+                    if not content:
+                        answer, status = "模型空回复", "FAILED"
+                    else:
+                        self.on_log("[local-agent] 模型直接给出文本回答")
+                        answer = content
+                    break
+                malformed = 0
+                messages.append({"role": "assistant", "content": content})
+                self.on_log(f"[codeact] 执行代码块（{len(code.splitlines())} 行）")
+                res = runner.run(code, timeout=120)
+                kind = res.get("kind")
+                if kind == "finished":
+                    answer = str(res.get("answer", ""))
+                    break
+                if kind == "stopped":
+                    answer, status = "已停止", "FAILED"
+                    break
+                if kind == "timeout":
+                    self.on_log("[codeact] 代码块执行超时（>120s）")
+                    answer, status = "代码块执行超时（>120s），任务未完成", "FAILED"
+                    break
+                obs = res.get("output") or "(无输出)"
+                self.on_log("[codeact] 结果: " + obs[:400].replace("\n", " | "))
+                messages.append({"role": "user", "content": "执行结果：\n" + obs})
+            else:
+                answer, status = f"达到最大步数 {self.max_steps}，任务未完成", "FAILED"
+        finally:
+            self.on_log(
+                f"[local-agent] 结束: {status} | steps={self.stats['steps']} "
+                f"tokens={self.stats['total_tokens']}"
+            )
+            self._save_result(answer, status)
+            done = runner.submit(self._final_shot)
+            done.wait(3)
+            done = runner.submit(self.browser.close)
+            done.wait(3)
+            try:
+                runner.stop()
+            except Exception:
+                pass
+        return answer, status
+
+
+def _load_local_config():
+    path = os.path.join(BASE, "config.json")
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def ensure_browser_up(on_log=None):
+    try:
+        with urlopen(CDP_URL + "/json/version", timeout=2) as r:
+            if r.status == 200:
+                return True
+    except Exception:
+        pass
+    try:
+        subprocess.run(
+            ["bash", os.path.join(BASE, "scripts", "start_browser.sh")],
+            cwd=BASE,
+            timeout=90,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+    except Exception as e:  # noqa: BLE001
+        if on_log:
+            on_log(f"[webui] 启动本地浏览器失败: {e}")
+    try:
+        with urlopen(CDP_URL + "/json/version", timeout=2) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def run_local_job(job):
+    """Entry called by the webui worker: execute task locally in this container."""
+    cfg = _load_local_config()
+    sandbox_root = os.path.join(job.outdir, "sandbox")
+    browser_ok = ensure_browser_up(job.log)
+    job.log(
+        f"[webui] 本地执行（SCNet Notebook 容器）| 沙箱: {sandbox_root} | "
+        f"本地 Chromium CDP: {'就绪' if browser_ok else '不可用'}"
+    )
+    agent = LocalCodeActAgent(
+        cfg, job.task, job.website, sandbox_root, job.outdir,
+        task_id=job.id, on_log=job.log,
+    )
+    agent.run()

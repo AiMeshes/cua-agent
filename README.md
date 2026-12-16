@@ -4,6 +4,15 @@
 
 Submission template for the [WebRetriever Challenge](https://mininglamp-ai.github.io/WebRetriever_Challenge/), built on the [WebRetriever](https://github.com/Mininglamp-AI/WebRetriever) framework. Includes a complete [UI-TARS 1.5](https://github.com/bytedance/UI-TARS) reference Agent.
 
+## 📦 Windows Client Download
+
+Prebuilt Windows client (CodeAct edition, source in `window/`):
+
+- Web console / download page: https://c-2133094690118287362.dzai.scnet.cn:58043/
+- Direct exe download: https://c-2133094690118287362.dzai.scnet.cn:58043/download/agent-client.exe
+
+> Put a `config.json` (see `window/config.example.json`) next to the exe before running.
+
 ## ⚡ What You Need to Do
 
 ```

@@ -104,6 +104,60 @@ def extract_code_block(text: str) -> str | None:
     return code if code.strip() else None
 
 
+def looks_like_tool_markup(text: str) -> bool:
+    """Detect leaked native tool-call markup (e.g. DeepSeek DSML/XML) in content."""
+    if not text:
+        return False
+    low = text.lower()
+    return (
+        "dsml" in low
+        or "<|tool" in low
+        or "invoke name=" in low
+        or '"tool_calls"' in low
+    )
+
+
+_RE_DSML_INVOKE = re.compile(
+    r"<[｜|]\s*DSML\s*[｜|]\s*invoke\s+name=\"([^\"]+)\"\s*>(.*?)</[｜|]\s*DSML\s*[｜|]\s*invoke\s*>",
+    re.DOTALL | re.IGNORECASE,
+)
+_RE_DSML_PARAM = re.compile(
+    r"<[｜|]\s*DSML\s*[｜|]\s*parameter\s+name=\"([^\"]+)\"[^>]*>(.*?)</[｜|]\s*DSML\s*[｜|]\s*parameter\s*>",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def parse_dsml_tool_calls(text: str):
+    """Parse leaked DSML tool-call markup into [{name, arguments}] (best effort)."""
+    calls = []
+    for m in _RE_DSML_INVOKE.finditer(text or ""):
+        name = m.group(1).strip()
+        body = m.group(2)
+        args = {}
+        for pm in _RE_DSML_PARAM.finditer(body):
+            key = pm.group(1).strip()
+            val = pm.group(2).strip()
+            try:
+                val = json.loads(val)
+            except Exception:
+                pass
+            args[key] = val
+        calls.append({"name": name, "arguments": args})
+    return calls
+
+
+def dsml_calls_to_code(calls) -> str:
+    """Convert parsed DSML calls into equivalent Python statements."""
+    lines = []
+    for c in calls:
+        parts = []
+        for k, v in (c.get("arguments") or {}).items():
+            if isinstance(k, str) and k.isidentifier():
+                parts.append(f"{k}={v!r}")
+        lines.append(f"{c['name']}({', '.join(parts)})")
+    return "\n".join(lines)
+
+
 class WindowsAgent:
     def __init__(
         self,
@@ -231,8 +285,9 @@ class WindowsAgent:
         if self.execution_mode == "codeact":
             prompt += (
                 "\n## 执行方式：CodeAct（Python 代码块）\n"
-                "你不是通过 JSON 工具调用行动，而是输出一段可执行的 Python 代码来完成任务。\n"
+                "你不是通过 JSON/XML 工具调用行动，而是输出一段可执行的 Python 代码来完成任务。\n"
                 "- 每次回复用 ```python ... ``` 代码块给出要执行的代码（简单问题也可直接用文本回答）。\n"
+                "- 严禁输出 DSML、<｜tool▁calls｜>、<invoke>、JSON tool_calls 等工具调用标记。\n"
                 "- 代码在持久化 Python 会话中执行：变量跨轮保留；stdout 与最后一个表达式的值会作为"
                 "“执行结果”返回给你。\n"
                 "- 以下函数已注入，直接调用即可（不要 import 它们）：\n"
@@ -647,6 +702,7 @@ class WindowsAgent:
         self.transcript = messages
         ns = self._make_codeact_namespace()
         started = time.time()
+        malformed = 0
         for step in range(1, self.max_steps + 1):
             self.stats["steps"] += 1
             if self.stop_event.is_set():
@@ -712,13 +768,38 @@ class WindowsAgent:
 
             content = (msg.content or "").strip()
             code = extract_code_block(content)
+            if code is None and content and looks_like_tool_markup(content):
+                calls = parse_dsml_tool_calls(content)
+                if calls:
+                    self.on_log(
+                        "[codeact] 将 DSML 工具调用转为代码执行: "
+                        + ", ".join(c["name"] for c in calls)
+                    )
+                    code = dsml_calls_to_code(calls)
             if code is None:
+                if content and looks_like_tool_markup(content):
+                    malformed += 1
+                    self.on_log("[agent] 模型输出了工具调用标记而非 python 代码块，要求改写")
+                    messages.append({"role": "assistant", "content": content})
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            "请不要输出 DSML/XML/JSON 工具调用标记。用 ```python ... ``` "
+                            "代码块写 Python 代码，直接调用已注入的函数（如 write_file(...)、"
+                            "run_powershell(...)、finished(...)）。"
+                        ),
+                    })
+                    self.transcript = messages
+                    if malformed >= 4:
+                        return self._finish("模型多次未按要求输出 Python 代码块")
+                    continue
                 if not content:
                     self.on_log("[agent] 模型空回复")
                     return self._finish("模型空回复")
                 self.on_log("[agent] 模型直接给出文本回答（未执行代码）")
                 return self._finish(content)
 
+            malformed = 0
             messages.append({"role": "assistant", "content": content})
             self.on_log(f"[codeact] 执行代码块（{len(code.splitlines())} 行）")
             res = self._exec_code(code, ns)

@@ -24,7 +24,10 @@ BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WEBUI = os.path.dirname(os.path.abspath(__file__))
 RUNS = os.path.join(BASE, "webui_runs")
 INDEX = os.path.join(WEBUI, "index.html")
+DOWNLOADS = os.path.join(WEBUI, "downloads")
+EXE_PATH = os.path.join(DOWNLOADS, "agent-client.exe")
 os.makedirs(RUNS, exist_ok=True)
+os.makedirs(DOWNLOADS, exist_ok=True)
 
 
 class Job:
@@ -78,24 +81,40 @@ def run_job(job: Job):
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
     env.setdefault("OPENCODE_SESSION", "ses_web_" + job.id)
-    cmd = ["bash", os.path.join(BASE, "scripts", "run_local.sh"), task_file, job.outdir]
-    job.log("$ " + " ".join(cmd))
     rc = -1
-    try:
-        job.proc = subprocess.Popen(
-            cmd,
-            cwd=BASE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-            env=env,
-        )
-        for line in job.proc.stdout:
-            job.log(line.rstrip("\n"))
-        rc = job.proc.wait()
-    except Exception as e:  # noqa: BLE001
-        job.log(f"[webui] 启动失败: {e}")
+    mode = os.environ.get("WEBUI_AGENT", "local").strip().lower()
+    if mode != "legacy":
+        # 在 SCNet Notebook 容器内本地执行：CodeAct + bash/文件/本地 Chromium 工具
+        job.log("[webui] 执行后端：本地 CodeAct（SCNet Notebook 容器内）")
+        try:
+            try:
+                from . import local_agent
+            except Exception:
+                import local_agent
+            local_agent.run_local_job(job)
+        except Exception as e:  # noqa: BLE001
+            import traceback
+
+            job.log(f"[webui] 本地执行异常: {e}")
+            job.log(traceback.format_exc()[-2000:])
+    else:
+        cmd = ["bash", os.path.join(BASE, "scripts", "run_local.sh"), task_file, job.outdir]
+        job.log("$ " + " ".join(cmd))
+        try:
+            job.proc = subprocess.Popen(
+                cmd,
+                cwd=BASE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                env=env,
+            )
+            for line in job.proc.stdout:
+                job.log(line.rstrip("\n"))
+            rc = job.proc.wait()
+        except Exception as e:  # noqa: BLE001
+            job.log(f"[webui] 启动失败: {e}")
 
     result_path = os.path.join(job.outdir, f"0_{job.id}", "result.json")
     if os.path.exists(result_path):
@@ -147,6 +166,19 @@ async def index():
 @app.get("/api/health")
 async def health():
     return {"ok": True, "queued": QUEUE.qsize(), "jobs": len(JOBS)}
+
+
+@app.get("/download/agent-client.exe")
+async def download_client():
+    """下载 Windows 客户端（exe 放在 webui/downloads/agent-client.exe）。"""
+    if not os.path.isfile(EXE_PATH):
+        return JSONResponse({"error": "exe not uploaded"}, status_code=404)
+    return FileResponse(
+        EXE_PATH,
+        media_type="application/octet-stream",
+        filename="agent-client.exe",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.post("/api/run")
