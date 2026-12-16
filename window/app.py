@@ -1,8 +1,11 @@
 """Tkinter desktop client for the Windows CUA agent."""
 import ctypes
+import json
 import os
 import queue
+import sys
 import threading
+import urllib.request
 import tkinter as tk
 from tkinter import messagebox, scrolledtext, ttk
 
@@ -13,7 +16,11 @@ from .memory import SessionMemory
 from .sandbox import Sandbox
 
 DEFAULT_ROOT = os.path.join(os.path.expanduser("~"), "CUA-Sandbox")
-HERE = os.path.dirname(os.path.abspath(__file__))
+# 打包为 exe 后（PyInstaller），配置和记忆放在 exe 同级目录，而不是 _MEIPASS 临时目录
+if getattr(sys, "frozen", False):
+    HERE = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, "config.json")
 MEMORY_PATH = os.path.join(HERE, "memory", "session.json")
 
@@ -34,6 +41,10 @@ class App:
         self.queue = queue.Queue()
         self.stop_event = threading.Event()
         self.worker = None
+        self.threads = {}
+        self._next_tid = 1
+        self._group_active = False
+        self._merge_results = []
         self.sandbox_root = DEFAULT_ROOT
         self.photo = None
         self._build()
@@ -46,7 +57,7 @@ class App:
         top = ttk.Frame(self.root, padding=12)
         top.pack(fill="x")
 
-        ttk.Label(top, text="任务（Enter 执行）").grid(row=0, column=0, sticky="nw", pady=4)
+        ttk.Label(top, text="任务（Enter 执行；运行中提交=Steer）").grid(row=0, column=0, sticky="nw", pady=4)
         self.task_text = tk.Text(top, height=3, wrap="word", font=("Microsoft YaHei UI", 10))
         self.task_text.grid(row=0, column=1, columnspan=5, sticky="ew", padx=8)
         self.task_text.bind("<Return>", self._on_task_enter)
@@ -89,9 +100,13 @@ class App:
             side="left", padx=12
         )
         self.model_var = tk.StringVar(value="")
-        ttk.Label(bar, textvariable=self.model_var, foreground="#666").pack(
-            side="right"
+        self.model_box = ttk.Combobox(
+            bar, textvariable=self.model_var, state="readonly",
+            width=28, values=[],
         )
+        self.model_box.pack(side="right", padx=(0, 4))
+        self.model_box.bind("<<ComboboxSelected>>", self._on_model_change)
+        ttk.Label(bar, text="模型：", foreground="#666").pack(side="right")
         self.ctx_var = tk.StringVar(value="上下文: -")
         ttk.Label(bar, textvariable=self.ctx_var, foreground="#666").pack(
             side="right", padx=8
@@ -162,11 +177,91 @@ class App:
         ).pack(anchor="w")
 
     def _load_model_label(self):
+        self._model_meta = {}
         try:
             cfg = load_config(CONFIG_PATH)
-            self.model_var.set(f"模型：{cfg.get('api_model')}")
+            cur = cfg.get("api_model") or ""
+            self.model_var.set(cur)
+            self.model_box.configure(values=[cur])
         except Exception as e:  # noqa: BLE001
-            self.model_var.set(f"配置错误：{e}")
+            self.model_var.set("")
+            self._log(f"[ui] 配置错误：{e}")
+            return
+        threading.Thread(
+            target=self._fetch_models, args=(cfg, cur), daemon=True
+        ).start()
+
+    def _fetch_models(self, cfg, cur):
+        """后台从 {api_base}/models 拉取当前订阅可用的 chat 模型列表。"""
+        models = []
+        meta = {}
+        try:
+            req = urllib.request.Request(
+                cfg["api_base"].rstrip("/") + "/models",
+                headers={
+                    "Authorization": "Bearer " + cfg["api_key"],
+                    "User-Agent": "cua-windows/1.0",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            items = data.get("data", data) if isinstance(data, dict) else data
+            for m in items:
+                if not isinstance(m, dict):
+                    continue
+                if m.get("type") not in (None, "chat"):
+                    continue
+                caps = (m.get("capabilities") or {}).get("tools") or {}
+                if caps.get("supported") is False:
+                    continue
+                mid = m.get("id")
+                if not mid:
+                    continue
+                mods = (m.get("modalities") or {}).get("input") or []
+                vision = any(str(x).startswith("image") for x in mods)
+                meta[mid] = {"vision": vision}
+                models.append(mid)
+        except Exception as e:  # noqa: BLE001
+            self.queue.put(("log", f"[ui] 获取模型列表失败，使用内置列表：{e}"))
+        if not models:
+            models = [
+                "deepseek-v4.1-flash", "kimi-k3", "glm-5.3",
+                "qwen3.8-flash", "minimax-m3", "grok-4.7",
+                "hy4-flash", "glm-5.4",
+            ]
+        if cur and cur not in models:
+            models.insert(0, cur)
+        self.queue.put(("models", (models, meta)))
+
+    def _apply_models(self, payload):
+        models, meta = payload
+        self._model_meta = meta or {}
+        self._model_choices = models
+        self.model_box.configure(values=models)
+        cur = self.model_var.get()
+        if cur in models:
+            self.model_var.set(cur)
+
+    def _on_model_change(self, _event=None):
+        new_model = self.model_var.get().strip()
+        if not new_model:
+            return
+        try:
+            with open(CONFIG_PATH, encoding="utf-8") as f:
+                cfg = json.load(f)
+            cfg["api_model"] = new_model
+            tmp = CONFIG_PATH + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, ensure_ascii=False, indent=4)
+            os.replace(tmp, CONFIG_PATH)
+        except Exception as e:  # noqa: BLE001
+            self._log(f"[ui] 保存模型选择失败：{e}")
+            return
+        meta = getattr(self, "_model_meta", {}).get(new_model, {})
+        tip = "（下个任务生效）"
+        if meta.get("vision") is False:
+            tip += " 注意：该模型不支持图片输入，建议取消勾选 GUI 工具"
+        self._log(f"[ui] 模型已切换为：{new_model} {tip}")
 
     # ---- actions -------------------------------------------------
     def _open_sandbox(self):
@@ -195,8 +290,6 @@ class App:
         self._log("[memory] 已清空历史记忆")
 
     def start(self):
-        if self.worker and self.worker.is_alive():
-            return
         task = self.task_text.get("1.0", "end").strip()
         if not task:
             messagebox.showwarning("提示", "请先填写任务")
@@ -206,6 +299,41 @@ class App:
         steps = int(self.steps_var.get() or 30)
         use_memory = bool(self.memory_var.get())
         self.task_text.delete("1.0", "end")
+
+        # 是否已有任务线程在跑（原任务/前一条新指令）→ 走 steering 打断
+        pending = [
+            t for t in self.threads.values() if not t.get("done")
+        ] if self._group_active else []
+        if pending:
+            ctx_parts = []
+            for t in pending:
+                ag = t.get("agent")
+                if ag is not None:
+                    try:
+                        ctx_parts.append(ag.progress_summary())
+                    except Exception:
+                        pass
+                    try:
+                        ag.request_steer(task)
+                    except Exception:
+                        pass
+            self._log("")
+            self._log("=== Steering 打断 ===")
+            self._log("新指令：" + task)
+            for t in pending:
+                self._log(f"[steer] 已通知线程「{t['label']}」让出执行")
+            self._spawn_thread(
+                task, root, gui, steps, use_memory,
+                label=f"新指令#{self._next_tid}",
+                steer_context="\n\n".join(ctx_parts),
+            )
+            self._log("[steer] 新指令已在独立线程启动")
+            return
+
+        # 全新的任务组
+        self.threads = {}
+        self._merge_results = []
+        self._group_active = True
         self.stop_event.clear()
         self.ctx_var.set("上下文: -")
         self._set_running(True)
@@ -215,12 +343,25 @@ class App:
         self._log("输入：" + task)
         if use_memory:
             self._log("[memory] 已启用历史记忆")
-        self.worker = threading.Thread(
+        self._spawn_thread(
+            task, root, gui, steps, use_memory,
+            label="原任务", steer_context="",
+        )
+
+    def _spawn_thread(self, task, root, gui, steps, use_memory, label, steer_context):
+        tid = self._next_tid
+        self._next_tid += 1
+        rec = {"id": tid, "task": task, "label": label, "thread": None,
+               "agent": None, "done": False}
+        self.threads[tid] = rec
+        self._set_running(True)
+        th = threading.Thread(
             target=self._run_agent,
-            args=(task, root, gui, steps, use_memory),
+            args=(tid, task, root, gui, steps, use_memory, steer_context, label),
             daemon=True,
         )
-        self.worker.start()
+        rec["thread"] = th
+        th.start()
 
     def _on_task_enter(self, _event=None):
         self.start()
@@ -232,9 +373,9 @@ class App:
 
     def stop(self):
         self.stop_event.set()
-        self._log("[ui] 已请求停止，等待当前步骤结束…")
+        self._log("[ui] 已请求停止，等待各线程结束…")
 
-    def _run_agent(self, task, root, gui, steps, use_memory):
+    def _run_agent(self, tid, task, root, gui, steps, use_memory, steer_context, label):
         try:
             cfg = load_config(CONFIG_PATH)
             sandbox = Sandbox(root)
@@ -249,11 +390,21 @@ class App:
                 on_context=lambda est, lim: self.queue.put(("ctx", (est, lim))),
                 stop_event=self.stop_event,
                 memory=memory,
+                steer_context=steer_context,
             )
+            rec = self.threads.get(tid)
+            if rec is not None:
+                rec["agent"] = agent
             answer = agent.run(task)
-            self.queue.put(("done", answer))
+            self.queue.put(("thread_done", {
+                "id": tid, "task": task, "label": label,
+                "answer": answer, "error": "",
+            }))
         except Exception as e:  # noqa: BLE001
-            self.queue.put(("error", f"{type(e).__name__}: {e}"))
+            self.queue.put(("thread_done", {
+                "id": tid, "task": task, "label": label,
+                "answer": "", "error": f"{type(e).__name__}: {e}",
+            }))
 
     # ---- queue ---------------------------------------------------
     def _drain(self):
@@ -270,20 +421,50 @@ class App:
                     self.ctx_var.set(
                         f"上下文 ≈ {est / 1000:.1f}k / {limit / 1000:.0f}k ({pct}%)"
                     )
-                elif kind == "done":
-                    self._log("\n=== 最终答案 ===")
-                    self._log(payload or "（空）")
-                    self.status_var.set("完成")
-                    self._set_running(False)
-                    self.refresh_memory()
-                elif kind == "error":
-                    self._log(f"[错误] {payload}")
-                    self.status_var.set("失败")
-                    self._set_running(False)
-                    self.refresh_memory()
+                elif kind == "thread_done":
+                    self._on_thread_done(payload)
+                elif kind == "models":
+                    self._apply_models(payload)
         except queue.Empty:
             pass
         self.root.after(120, self._drain)
+
+    def _on_thread_done(self, info):
+        tid = info.get("id")
+        rec = self.threads.get(tid)
+        if rec is not None:
+            rec["done"] = True
+        if info.get("error"):
+            self._log(f"[线程 {info['label']}] 出错：{info['error']}")
+        else:
+            self._log(f"[线程 {info['label']}] 结束：{info.get('answer') or '（空）'}")
+        self._merge_results.append(info)
+        # 还有线程没结束就继续等（原任务线程与 steer 线程各自跑完）
+        if any(not t.get("done") for t in self.threads.values()):
+            return
+        results = sorted(self._merge_results, key=lambda x: x["id"])
+        self._log("")
+        if len(results) == 1 and results[0]["label"] == "原任务":
+            self._log("=== 最终答案 ===")
+            self._log(results[0].get("answer") or "（空）")
+        else:
+            self._log("=== 归并结果 ===")
+            for r in results:
+                self._log(f"【{r['label']}】{r['task']}")
+                if r.get("error"):
+                    self._log("  错误：" + r["error"])
+                else:
+                    self._log("  结果：" + (r.get("answer") or "（空）"))
+            summary = "；".join(
+                f"{r['label']}→{(r.get('answer') or r.get('error') or '空')[:120]}"
+                for r in results
+            )
+            self._log("归并：" + summary)
+        ok = all(not r.get("error") for r in results)
+        self._group_active = False
+        self._set_running(False)
+        self.status_var.set("完成" if ok else "失败")
+        self.refresh_memory()
 
     def _log(self, text):
         self.log.configure(state="normal")
@@ -328,7 +509,11 @@ class App:
 
     def _set_running(self, running):
         self.status_var.set("运行中" if running else "待命")
-        self.run_btn.configure(state="disabled" if running else "normal")
+        # 运行中仍允许提交：作为 steering 新指令打断当前任务
+        self.run_btn.configure(
+            state="normal",
+            text="发送新指令(Steer)" if running else "开始执行",
+        )
         self.stop_btn.configure(state="normal" if running else "disabled")
 
 

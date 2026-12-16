@@ -19,7 +19,10 @@ def enable_dpi_awareness():
 
 def main(argv=None):
     enable_dpi_awareness()
-    here = os.path.dirname(os.path.abspath(__file__))
+    if getattr(sys, "frozen", False):
+        here = os.path.dirname(os.path.abspath(sys.executable))
+    else:
+        here = os.path.dirname(os.path.abspath(__file__))
     parser = argparse.ArgumentParser(description="CUA Windows client (headless)")
     parser.add_argument("--task", help="要执行的任务")
     parser.add_argument(
@@ -36,6 +39,9 @@ def main(argv=None):
     )
     parser.set_defaults(gui=True)
     parser.add_argument("--max-steps", type=int, default=30)
+    parser.add_argument(
+        "--model", default=None, help="覆盖 config.json 中的 api_model（切换模型）"
+    )
     parser.add_argument(
         "--session",
         default=os.path.join(here, "memory", "session.json"),
@@ -55,6 +61,8 @@ def main(argv=None):
         parser.error("--task 必填（除非使用 --clear-memory）")
 
     cfg = load_config(args.config or os.path.join(here, "config.json"))
+    if args.model:
+        cfg["api_model"] = args.model
     sandbox = Sandbox(args.root)
     memory = SessionMemory(args.session, enabled=not args.no_memory)
     agent = WindowsAgent(

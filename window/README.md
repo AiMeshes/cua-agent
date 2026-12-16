@@ -90,6 +90,9 @@ python -m window.cli --task "打开记事本输入一段文字"
 
 ## 界面
 
+- 顶部右侧有**模型下拉框**：启动时从 `{api_base}/models` 拉取当前订阅可用的 chat+tools 模型（OpenCode Go 约 32 个），
+  选择后写回 `config.json` 的 `api_model`，下个任务生效；选到不支持图片输入的模型会提示关闭 GUI 工具。
+  CLI 可用 `--model <id>` 临时覆盖。
 - 窗口标题为“agent 客户端”；任务输入框按 **Enter** 直接触发“开始执行”并清空输入（Shift+Enter 换行），
   本次输入会以 `输入：…` 追加到运行日志；
 - 运行日志只追加、自动滚动到底部，提交新任务不会清空或重刷旧日志；
@@ -97,6 +100,16 @@ python -m window.cli --task "打开记事本输入一段文字"
   面板随窗口一起伸展；
 - 截图会随面板大小自动等比缩放；右侧 Notebook 标签页切换“屏幕截图 / 历史记忆”；
 - 顶部状态栏显示模型与当前上下文占用。
+
+## Steering 打断（运行中提交新指令）
+
+- 运行中再次按 Enter / 点“发送新指令(Steer)”会走 steering：
+  - 给正在运行的任务线程发送 steer 信号：正在执行的 PowerShell 工具被终止（Job Object + 进程树强杀），
+    当前模型回复作废，原线程返回 `【原任务被打断】已执行：…` 后退出；
+  - 新指令在**新的独立线程**启动，系统提示附带原任务的 `progress_summary()`（原任务、已执行动作、最近工具结果），
+    让它接着做而不是从零开始；
+  - 所有线程结束后在日志输出 `=== 归并结果 ===`（每个线程的任务、结果和归并摘要），状态更新并刷新记忆；
+- 普通单任务仍输出 `=== 最终答案 ===`；“停止”按钮对所有线程生效。
 
 ## 多轮历史记忆
 
@@ -146,6 +159,19 @@ GUI 工具默认开启（桌面客户端勾选框、CLI 的 `--gui` 默认值）
 
 因此：只适合运行自己可控的任务；执行不受信任的代码请用 Windows Sandbox（专业版/企业版）、
 Hyper-V 或容器等真正的隔离环境。
+
+## 打包为 exe（PyInstaller）
+
+```bat
+python -m pip install pyinstaller
+window\build_exe.bat
+```
+
+- 入口为仓库根目录的 `window_entry.py`；产物为 `dist\agent客户端.exe`（onefile + windowed）
+- 打包后 `config.json` 与 `memory/` 位于 exe 同级目录（不再写 `_MEIPASS` 临时目录）；
+- 沙箱 `.bin\python.cmd` 不能指向 exe 自身，会自动查找本机真实 Python（注册表 / PATH（跳过 WindowsApps 商店别名）/ 常见安装目录），
+  找不到时写入报错 shim，避免商店别名在清洗环境下挂起；
+- 把 `config.json` 放到 exe 同目录即可运行。
 
 ## 安全建议
 

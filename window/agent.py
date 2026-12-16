@@ -2,6 +2,7 @@
 import base64
 import json
 import os
+import sys
 import threading
 import time
 
@@ -17,6 +18,12 @@ def load_config(explicit: str | None = None) -> dict:
     candidates = [
         explicit,
         os.environ.get("CUA_WINDOW_CONFIG"),
+    ]
+    if getattr(sys, "frozen", False):
+        candidates.append(
+            os.path.join(os.path.dirname(os.path.abspath(sys.executable)), "config.json")
+        )
+    candidates += [
         os.path.join(here, "config.json"),
         os.path.join(here, "..", "config.json"),
     ]
@@ -51,6 +58,16 @@ def estimate_text_tokens(text: str) -> int:
     return int(ascii_chars / 4) + int(other * 0.9) + 1
 
 
+class _AbortFlag:
+    """Duck-typed stop_event: true when any wrapped event is set."""
+
+    def __init__(self, *events):
+        self._events = events
+
+    def is_set(self) -> bool:
+        return any(e.is_set() for e in self._events)
+
+
 class WindowsAgent:
     def __init__(
         self,
@@ -63,6 +80,7 @@ class WindowsAgent:
         stop_event: threading.Event | None = None,
         memory=None,
         on_context=None,
+        steer_context: str = "",
     ):
         self.cfg = config
         self.memory = memory
@@ -94,6 +112,13 @@ class WindowsAgent:
         self.on_screenshot = on_screenshot or (lambda path: None)
         self.on_context = on_context or (lambda tokens, limit: None)
         self.stop_event = stop_event or threading.Event()
+        # ---- steering（新指令打断原任务） ----
+        self.steer_event = threading.Event()
+        self._steer_note = ""
+        self._abort_flag = _AbortFlag(self.stop_event, self.steer_event)
+        self.extra_context = (steer_context or "").strip()
+        self._actions = []
+        self._last_tool = ""
         self.transcript = []
         self.answer = ""
         self.model = config.get("api_model")
@@ -141,6 +166,12 @@ class WindowsAgent:
             f"- 当前时间：{time.strftime('%Y-%m-%d %H:%M:%S')}\n"
             "用户询问模型、服务或配置相关问题时，直接依据以上信息回答，不要翻查系统文件。\n"
         )
+        if self.extra_context:
+            prompt += (
+                "\n## 被打断的原任务（供参考）\n"
+                + self.extra_context
+                + "\n以上是用户发送新指令前原任务的进展；请在此基础上完成当前新指令，避免重复已完成的操作。\n"
+            )
         history = (
             self.memory.render()
             if self.memory is not None and getattr(self.memory, "enabled", False)
@@ -172,6 +203,29 @@ class WindowsAgent:
             except Exception as e:  # noqa: BLE001
                 self.on_log(f"[memory] 保存历史失败: {e}")
         return answer
+
+    # ---- steering --------------------------------------------------
+    def request_steer(self, text: str = ""):
+        """Ask the running task to yield to a new user instruction."""
+        self._steer_note = text or "用户发送了新指令"
+        self.steer_event.set()
+
+    def progress_summary(self) -> str:
+        lines = [f"原任务：{self._task or '（空）'}"]
+        if self._actions:
+            lines.append("已执行的动作：")
+            lines.extend("- " + a for a in self._actions[-12:])
+        if self._last_tool:
+            lines.append("最近一次工具结果（截断）：" + self._last_tool[:800])
+        lines.append("状态：被用户的新指令打断，尚未完成。")
+        return "\n".join(lines)
+
+    def _finish_steered(self) -> str:
+        note = "【原任务被打断】"
+        if self._actions:
+            note += "已执行：" + "；".join(self._actions[-6:]) + "。"
+        note += "未给出最终答案。"
+        return self._finish(note)
 
     # ---- context budget & compression -----------------------------
     def _estimate_tokens(self, messages) -> int:
@@ -377,6 +431,8 @@ class WindowsAgent:
         self.touched_files = set()
         self.used_tools = set()
         self._has_summary = False
+        self._actions = []
+        self._last_tool = ""
         self.on_log(f"[agent] 沙箱: {self.sandbox.root}")
         self.on_log(f"[agent] 模型: {self.model} | GUI 工具: {self.allow_gui}")
         messages = [
@@ -389,6 +445,9 @@ class WindowsAgent:
             if self.stop_event.is_set():
                 self.on_log("[agent] 用户停止")
                 return self._finish("已停止")
+            if self.steer_event.is_set():
+                self.on_log("[steer] 收到新指令，原任务让出执行")
+                return self._finish_steered()
             if time.time() - started > 15 * 60:
                 self.on_log("[agent] 超时：任务超过 15 分钟")
                 return self._finish("超时：任务超过 15 分钟")
@@ -464,6 +523,12 @@ class WindowsAgent:
                     return self._finish(f"模型调用失败: {e}")
 
             msg = resp.choices[0].message
+            if self.stop_event.is_set():
+                self.on_log("[agent] 用户停止")
+                return self._finish("已停止")
+            if self.steer_event.is_set():
+                self.on_log("[steer] 收到新指令，原任务让出执行（当前模型回复作废）")
+                return self._finish_steered()
             tool_calls = getattr(msg, "tool_calls", None)
             if not tool_calls:
                 self.on_log("[agent] 模型直接给出回答（未调用工具）")
@@ -506,6 +571,7 @@ class WindowsAgent:
                     self.on_log(f"[agent] 完成：{answer}")
                     return self._finish(answer)
                 self.used_tools.add(name)
+                self._actions.append(f"{name}({str(args)[:100]})")
                 if (
                     name in ("write_file", "make_dir", "delete_path")
                     and args.get("path")
@@ -522,7 +588,7 @@ class WindowsAgent:
                         args,
                         self.sandbox,
                         self.allow_gui,
-                        stop_event=self.stop_event,
+                        stop_event=self._abort_flag,
                     )
                 messages.append({
                     "role": "tool",
@@ -530,7 +596,17 @@ class WindowsAgent:
                     "content": result,
                 })
                 self.transcript = messages
+                try:
+                    _parsed = json.loads(result)
+                    self._last_tool = json.dumps(
+                        _parsed.get("result", _parsed), ensure_ascii=False
+                    )[:1200]
+                except Exception:
+                    self._last_tool = (result or "")[:1200]
                 if self.stop_event.is_set():
                     return self._finish("已停止")
+                if self.steer_event.is_set():
+                    self.on_log("[steer] 收到新指令，原任务让出执行")
+                    return self._finish_steered()
         self.on_log(f"[agent] 达到最大步数 {self.max_steps}，任务未完成")
         return self._finish(f"达到最大步数 {self.max_steps}，任务未完成")

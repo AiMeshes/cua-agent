@@ -78,6 +78,7 @@ class Sandbox:
         os.makedirs(self.root, exist_ok=True)
         for sub in ("screenshots", ".tmp", "appdata", ".bin"):
             os.makedirs(os.path.join(self.root, sub), exist_ok=True)
+        self._real_python = self._find_real_python()
         self._write_python_shims()
         self.max_memory_mb = max_memory_mb
         self.max_processes = max_processes
@@ -106,20 +107,92 @@ class Sandbox:
         return os.path.relpath(path, self.root)
 
     # ---- environment ----------------------------------------------
+    def _find_real_python(self):
+        """Locate a real python.exe.
+
+        When frozen (PyInstaller exe) sys.executable is the GUI exe itself, so
+        fall back to registry / PATH (skipping the Microsoft Store alias, which
+        hangs under the scrubbed sandbox environment) / common install dirs.
+        """
+        if not getattr(sys, "frozen", False):
+            real = sys.executable
+            if real and os.path.isfile(real):
+                return real
+        cands = []
+        try:
+            import winreg
+
+            for root, sub in (
+                (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Python\PythonCore"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Python\PythonCore"),
+            ):
+                try:
+                    with winreg.OpenKey(root, sub) as k:
+                        i = 0
+                        while True:
+                            try:
+                                ver = winreg.EnumKey(k, i)
+                                i += 1
+                            except OSError:
+                                break
+                            try:
+                                with winreg.OpenKey(k, ver + r"\InstallPath") as ik:
+                                    p, _ = winreg.QueryValueEx(ik, "")
+                                    exe = os.path.join(p, "python.exe")
+                                    if os.path.isfile(exe):
+                                        cands.append(exe)
+                            except OSError:
+                                pass
+                except OSError:
+                    pass
+        except Exception:
+            pass
+        try:
+            import shutil
+
+            for name in ("python.exe", "python3.exe"):
+                p = shutil.which(name)
+                if p and "windowsapps" not in p.lower():
+                    cands.append(p)
+        except Exception:
+            pass
+        local = os.environ.get("LOCALAPPDATA", "")
+        for base in (
+            os.path.join(local, "Programs", "Python"),
+            os.path.join(local, "Python"),
+        ):
+            try:
+                if os.path.isdir(base):
+                    for d in sorted(os.listdir(base), reverse=True):
+                        exe = os.path.join(base, d, "python.exe")
+                        if os.path.isfile(exe):
+                            cands.append(exe)
+            except Exception:
+                pass
+        for c in cands:
+            if c.lower().endswith("python.exe") and os.path.isfile(c):
+                return c
+        return None
+
     def _write_python_shims(self):
         """Shim python/python3 to the real interpreter.
 
         The Microsoft Store alias (WindowsApps\\python.exe) hangs when launched
         with a scrubbed USERPROFILE/LOCALAPPDATA (it tries to register/install).
-        Putting shims that point at sys.executable first on PATH avoids that.
+        Putting shims first on PATH avoids that.
         """
         try:
-            real = sys.executable
-            if not real or not os.path.isfile(real):
-                return
+            real = self._real_python
             for name in ("python.cmd", "python3.cmd"):
                 path = os.path.join(self.root, ".bin", name)
-                content = f'@echo off\r\n"{real}" %*\r\n'
+                if real:
+                    content = f'@echo off\r\n"{real}" %*\r\n'
+                else:
+                    content = (
+                        "@echo off\r\n"
+                        "echo [sandbox] Python interpreter not found 1>&2\r\n"
+                        "exit /b 1\r\n"
+                    )
                 with open(path, "w", encoding="ascii", errors="ignore") as f:
                     f.write(content)
         except Exception:
@@ -132,9 +205,10 @@ class Sandbox:
         base_path = os.environ.get(
             "PATH", r"C:\Windows\System32;C:\Windows"
         )
-        py_dir = os.path.dirname(os.path.abspath(sys.executable))
+        real_py = self._real_python or self._find_real_python()
+        py_dir = os.path.dirname(real_py) if real_py else ""
         shim_dir = os.path.join(root, ".bin")
-        path = shim_dir + os.pathsep + py_dir + os.pathsep + base_path
+        path = shim_dir + (os.pathsep + py_dir if py_dir else "") + os.pathsep + base_path
         return {
             "PATH": path,
             "SystemRoot": os.environ.get("SystemRoot", r"C:\Windows"),
