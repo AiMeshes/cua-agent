@@ -1,0 +1,6 @@
+{
+  "api_base": "https://opencode.ai/inference/go/openai/v1",
+  "api_key": "oc_sk_xxx",
+  "api_model": "deepseek-v4.1-flash",
+  "execution_mode": "codeact"
+}

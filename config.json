@@ -1,9 +1,5 @@
 {
-    "api_base": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-    "api_key": "sk-ws-H.EEPRIHR.cENP.MEUCIFEPpQFtGHQya0vl_H8UOHIAjrzB8I_pOTCXdtCPD0jeAiEAk_pEGw-03RHaXIJ4-rMAKOmwRavZhvMJJpuZEDoNji4",
-    "api_model": "kimi-k2.6",
-    "api_ports": [],
-    "temperature": 0.7,
-    "top_p": 1.0,
-    "max_tokens": 8192
+    "api_base": "https://opencode.ai/inference/go/openai/v1",
+    "api_key": "oc_sk_xxx",
+    "api_model": "deepseek-v4.1-flash"
 }

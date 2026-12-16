@@ -17,3 +17,9 @@ __pycache__/
 # 评测输出（不要提交）
 test_results/
 logs/
+
+# Windows 客户端：本地配置（含 API key）、历史记忆与沙箱目录
+window/config.json
+window/default_config.py
+window/memory/
+CUA-Sandbox/

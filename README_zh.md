@@ -4,6 +4,15 @@
 
 [WebRetriever Challenge](https://mininglamp-ai.github.io/WebRetriever_Challenge/) 比赛提交模板，基于 [WebRetriever](https://github.com/Mininglamp-AI/WebRetriever) 框架，包含完整的 [UI-TARS 1.5](https://github.com/bytedance/UI-TARS) 参考 Agent 实现。
 
+## 📦 Windows 客户端下载
+
+预构建的 Windows 客户端（CodeAct 版，源码见 `window/`）：
+
+- Web 控制台 / 下载页：https://c-2133094690118287362.dzai.scnet.cn:58043/
+- exe 直接下载：https://c-2133094690118287362.dzai.scnet.cn:58043/download/agent-client.exe
+
+> 下载后请把 `config.json`（参考 `window/config.example.json`）放到 exe 同目录再运行。
+
 ## ⚡ 你需要做什么
 
 ```

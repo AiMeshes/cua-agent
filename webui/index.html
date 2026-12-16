@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CUA Agent 控制台</title>
+<style>
+  :root{
+    --bg:#0b1020; --panel:#121a2e; --panel2:#0e1626; --line:#22304d;
+    --text:#e8eefb; --muted:#8fa2c4; --accent:#3dd6c3; --accent2:#5aa7ff;
+    --ok:#3dd68c; --warn:#f2b84b; --err:#ff6b6b;
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0; background:radial-gradient(1200px 700px at 15% -10%, #16233f 0%, var(--bg) 55%);
+    color:var(--text); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+    min-height:100vh;
+  }
+  header{
+    display:flex; align-items:center; gap:14px; padding:18px 26px;
+    border-bottom:1px solid var(--line); background:rgba(11,16,32,.75); backdrop-filter:blur(8px);
+    position:sticky; top:0; z-index:5;
+  }
+  .logo{
+    width:38px;height:38px;border-radius:10px;display:grid;place-items:center;
+    background:linear-gradient(135deg,var(--accent),var(--accent2)); color:#06121c;
+    font-weight:800;font-size:12px;letter-spacing:.5px;
+  }
+  h1{font-size:17px;margin:0;font-weight:650}
+  .sub{color:var(--muted);font-size:12px;margin-top:2px}
+  .badge{
+    margin-left:auto;display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted);
+    border:1px solid var(--line);padding:7px 12px;border-radius:999px;background:var(--panel2);
+  }
+  .dl-btn{
+    margin-left:10px;display:inline-flex;align-items:center;gap:6px;text-decoration:none;
+    padding:8px 14px;border-radius:999px;font-size:12.5px;font-weight:600;
+    color:#07121d;background:linear-gradient(135deg,var(--accent),var(--accent2));
+  }
+  .dl-btn:hover{opacity:.9}
+  .dot{width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 10px var(--ok)}
+  main{max-width:1180px;margin:0 auto;padding:22px 26px 40px;display:grid;grid-template-columns:380px 1fr;gap:18px}
+  .card{background:linear-gradient(180deg,var(--panel),var(--panel2));border:1px solid var(--line);border-radius:14px;padding:18px}
+  .card h2{font-size:13px;letter-spacing:.4px;color:var(--muted);margin:0 0 14px;font-weight:600;text-transform:uppercase}
+  label{display:block;font-size:13px;color:var(--muted);margin:0 0 6px}
+  input,textarea{
+    width:100%;background:#0a1222;border:1px solid var(--line);border-radius:10px;color:var(--text);
+    padding:11px 12px;font-size:14px;outline:none;transition:border-color .15s;
+    font-family:inherit;
+  }
+  input:focus,textarea:focus{border-color:var(--accent)}
+  textarea{resize:vertical;min-height:120px;line-height:1.55}
+  .field{margin-bottom:14px}
+  .btn{
+    width:100%;border:0;border-radius:10px;padding:12px 14px;font-size:14px;font-weight:650;cursor:pointer;
+    background:linear-gradient(135deg,var(--accent),var(--accent2));color:#07121d;transition:opacity .15s;
+  }
+  .btn:disabled{opacity:.45;cursor:not-allowed}
+  .btn.ghost{background:transparent;border:1px solid var(--line);color:var(--text);font-weight:500;width:auto;padding:7px 12px;font-size:12px}
+  .chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+  .chip{
+    font-size:12px;color:var(--muted);border:1px dashed var(--line);border-radius:999px;
+    padding:6px 10px;cursor:pointer;background:transparent;
+  }
+  .chip:hover{color:var(--text);border-color:var(--accent)}
+  .hint{font-size:11.5px;color:var(--muted);line-height:1.6;margin-top:12px}
+  .right{display:grid;gap:18px;align-content:start}
+  .statusline{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+  .status{
+    display:inline-flex;align-items:center;gap:8px;padding:6px 12px;border-radius:999px;
+    font-size:12.5px;font-weight:600;border:1px solid var(--line);background:#0a1222;color:var(--muted);
+  }
+  .status .sdot{width:7px;height:7px;border-radius:50%;background:currentColor}
+  .status.queued{color:var(--warn)}
+  .status.running{color:var(--accent2)}
+  .status.success{color:var(--ok)}
+  .status.failed{color:var(--err)}
+  .meta{font-size:12px;color:var(--muted)}
+  .answer{
+    margin-top:14px;background:#0a1222;border:1px solid var(--line);border-radius:12px;padding:14px 16px;
+    font-size:15px;line-height:1.65;white-space:pre-wrap;word-break:break-word;min-height:74px;
+  }
+  .answer.empty{color:var(--muted);font-size:13px}
+  .err{color:var(--err);font-size:13px;margin-top:10px;white-space:pre-wrap}
+  .preview{margin-top:14px;border:1px solid var(--line);border-radius:12px;overflow:hidden;background:#080f1c;min-height:220px;display:grid;place-items:center}
+  .preview img{width:100%;display:block}
+  .preview .ph{color:var(--muted);font-size:13px;padding:40px 10px;text-align:center}
+  .logcard{grid-column:1 / -1}
+  .loghead{display:flex;align-items:center;gap:10px;margin-bottom:10px}
+  .loghead h2{margin:0}
+  .loghead .spacer{flex:1}
+  pre.log{
+    margin:0;background:#070d18;border:1px solid var(--line);border-radius:12px;padding:14px;
+    height:300px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    font-size:12px;line-height:1.55;color:#b9c8e6;white-space:pre-wrap;word-break:break-all;
+  }
+  .footer{max-width:1180px;margin:0 auto;padding:0 26px 28px;color:#5f7194;font-size:11.5px;text-align:center}
+  @media (max-width:880px){ main{grid-template-columns:1fr} }
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">CUA</div>
+  <div>
+    <h1>CUA Agent 控制台</h1>
+    <div class="sub">网页自动化 Agent · 实时步骤与答案</div>
+  </div>
+  <div class="badge"><span class="dot"></span> opencode-go · deepseek-v4.1-flash</div>
+  <a class="dl-btn" href="/download/agent-client.exe" download>⬇ 下载 Windows 客户端 (exe)</a>
+</header>
+
+<main>
+  <section class="card">
+    <h2>新建任务</h2>
+    <div class="field">
+      <label for="website">起始网址</label>
+      <input id="website" placeholder="https://example.com" value="https://example.com">
+    </div>
+    <div class="field">
+      <label for="task">任务描述 <span style="font-weight:400;color:#6f82a6">（Enter 开始执行，Shift+Enter 换行）</span></label>
+      <textarea id="task" placeholder="例如：打开页面，告诉我在售商品中价格最低的一项是什么？"></textarea>
+    </div>
+    <button class="btn" id="runBtn" onclick="startRun()">开始执行</button>
+    <div class="chips">
+      <button class="chip" onclick="useExample(0)">示例：读取页面标题</button>
+      <button class="chip" onclick="useExample(1)">示例：数据查询</button>
+    </div>
+    <div class="hint">
+      输入框按 Enter 直接开始执行并清空输入，本次输入会追加到下方日志。<br>
+      任务在本实例的 headless Chromium 中执行，一次只跑一个任务，其余自动排队。<br>
+      模型通过 OpenCode Go 调用，产生用量计入对应套餐。
+    </div>
+  </section>
+
+  <div class="right">
+    <section class="card">
+      <div class="statusline">
+        <span class="status" id="status" data-state="idle"><span class="sdot"></span><span id="statusText">待命</span></span>
+        <span class="meta" id="elapsed">0s</span>
+        <span class="meta" id="runIdMeta"></span>
+      </div>
+      <div class="answer empty" id="answer">提交任务后，最终答案会显示在这里。</div>
+      <div class="err" id="err"></div>
+    </section>
+
+    <section class="card">
+      <h2>最新截图</h2>
+      <div class="preview" id="preview"><div class="ph">运行开始后自动刷新当前页面截图</div></div>
+    </section>
+  </div>
+
+  <section class="card logcard">
+    <div class="loghead">
+      <h2>运行日志</h2>
+      <span class="meta" id="logCount"></span>
+      <div class="spacer"></div>
+      <label class="meta" style="margin:0;display:flex;align-items:center;gap:6px">
+        <input type="checkbox" id="autoScroll" checked style="width:auto"> 自动滚动
+      </label>
+      <button class="btn ghost" onclick="clearLog()">清空</button>
+    </div>
+    <pre class="log" id="log"></pre>
+  </section>
+</main>
+<div class="footer">CUA Agent · 部署于 SCNet · 通过自定义服务 8000 对外提供</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const EXAMPLES = [
+  { website: "https://example.com", task: "打开页面，告诉我页面上的主标题（heading）文字是什么，只回答标题本身。" },
+  { website: "https://data.worldbank.org/", task: "查询中国 2000 年至今青少年生育率（每 1000 名 15-19 岁女性的生育子女数）增速最快的年份是哪一年。" }
+];
+let runId = null, es = null, tick = null, shotTick = null, startedAt = 0, done = false;
+
+function useExample(i) {
+  $("website").value = EXAMPLES[i].website;
+  $("task").value = EXAMPLES[i].task;
+}
+
+function setStatus(state, text) {
+  const el = $("status");
+  el.dataset.state = state;
+  el.className = "status " + state;
+  $("statusText").textContent = text;
+}
+
+let logLineCount = 0;
+
+function appendLog(line) {
+  const log = $("log");
+  // 只追加文本节点，不清空、不重渲染整个日志区
+  log.appendChild(document.createTextNode(line + "\n"));
+  logLineCount++;
+  if (logLineCount > 5000) {
+    const text = log.textContent;
+    const cut = text.indexOf("\n", Math.floor(text.length * 0.3));
+    log.textContent = cut >= 0 ? text.slice(cut + 1) : text;
+    logLineCount = log.textContent.split("\n").length - 1;
+  }
+  if ($("autoScroll").checked) log.scrollTop = log.scrollHeight;
+  $("logCount").textContent = logLineCount + " 行";
+}
+
+function clearLog() {
+  $("log").textContent = "";
+  logLineCount = 0;
+  $("logCount").textContent = "";
+}
+
+function resetUI() {
+  done = false;
+  $("err").textContent = "";
+  $("answer").textContent = "正在执行，请稍候…";
+  $("answer").classList.add("empty");
+  $("elapsed").textContent = "0s";
+  // 日志不清空：新任务继续追加并滚动
+  $("preview").innerHTML = '<div class="ph">运行开始后自动刷新当前页面截图</div>';
+  $("runBtn").disabled = true;
+}
+
+async function startRun() {
+  const task = $("task").value.trim();
+  if (!task) { $("task").focus(); return; }
+  const website = $("website").value.trim() || "https://example.com";
+  resetUI();
+  setStatus("queued", "排队中");
+  try {
+    const r = await fetch("/api/run", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ task, website })
+    });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || "提交失败");
+    runId = j.run_id;
+    $("task").value = "";
+    appendLog("");
+    appendLog("=== 新任务 ===");
+    appendLog("输入：" + task);
+    appendLog("网址：" + website);
+    $("runIdMeta").textContent = "run " + runId;
+    startedAt = Date.now();
+    tick = setInterval(() => {
+      if (!done) $("elapsed").textContent = Math.floor((Date.now() - startedAt) / 1000) + "s";
+    }, 500);
+    attach(runId);
+    shotTick = setInterval(() => refreshShot(), 3000);
+  } catch (e) {
+    finish({ status: "failed", error: String(e) });
+  }
+}
+
+function attach(id) {
+  if (es) es.close();
+  es = new EventSource("/api/stream/" + id);
+  es.onmessage = (ev) => {
+    let m;
+    try { m = JSON.parse(ev.data); } catch { return; }
+    if (m.type === "log") appendLog(m.line);
+    else if (m.type === "status") {
+      if (m.status === "running") setStatus("running", "运行中");
+    }
+    else if (m.type === "done") finish(m);
+  };
+  es.onerror = () => { /* 服务端完成后会关闭连接；浏览器自动重连时忽略 */ };
+}
+
+function finish(m) {
+  if (done) return;
+  done = true;
+  if (es) { es.close(); es = null; }
+  clearInterval(tick); clearInterval(shotTick);
+  $("runBtn").disabled = false;
+  if (m.elapsed != null) $("elapsed").textContent = m.elapsed + "s";
+  if (m.status === "success") {
+    setStatus("success", "成功");
+    $("answer").textContent = m.answer || "（agent 未返回答案）";
+    $("answer").classList.remove("empty");
+    $("err").textContent = "";
+  } else {
+    setStatus("failed", "失败");
+    $("answer").textContent = m.answer || "（无答案）";
+    $("answer").classList.add("empty");
+    $("err").textContent = m.error || "";
+  }
+  refreshShot(true);
+}
+
+function refreshShot(force) {
+  if (!runId) return;
+  const box = $("preview");
+  const img = box.querySelector("img");
+  const url = "/api/shot/" + runId + "?t=" + Date.now();
+  if (img) { img.src = url; return; }
+  const probe = new Image();
+  probe.onload = () => {
+    box.innerHTML = "";
+    const el = document.createElement("img");
+    el.src = url;
+    box.appendChild(el);
+  };
+  probe.onerror = () => { if (force) box.innerHTML = '<div class="ph">暂未生成截图</div>'; };
+  probe.src = url;
+}
+
+// 任务输入框：Enter 触发“开始执行”，Shift+Enter 换行；忽略中文输入法组合态的回车
+$("task").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+    e.preventDefault();
+    if (!$("runBtn").disabled) startRun();
+  }
+});
+</script>
+</body>
+</html>
