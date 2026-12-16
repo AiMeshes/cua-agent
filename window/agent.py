@@ -33,10 +33,21 @@ def load_config(explicit: str | None = None) -> dict:
     ]
     for path in candidates:
         if path and os.path.isfile(path):
-            with open(path, encoding="utf-8") as f:
-                cfg = json.load(f)
+            try:
+                with open(path, encoding="utf-8") as f:
+                    cfg = json.load(f)
+            except Exception:
+                continue
             if cfg.get("api_base") and cfg.get("api_key") and cfg.get("api_model"):
                 return cfg
+    # 兜底：代码内置的默认配置（window/default_config.py，含 API key，已被 .gitignore 忽略）
+    try:
+        from .default_config import DEFAULT_CONFIG  # type: ignore
+
+        if DEFAULT_CONFIG.get("api_base") and DEFAULT_CONFIG.get("api_key") and DEFAULT_CONFIG.get("api_model"):
+            return dict(DEFAULT_CONFIG)
+    except Exception:
+        pass
     raise FileNotFoundError(
         "未找到有效配置：需要包含 api_base / api_key / api_model 的 config.json"
     )

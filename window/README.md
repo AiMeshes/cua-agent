@@ -36,6 +36,13 @@ window/
 
 ## 安装与配置
 
+- 打包版 exe 内置默认模型配置（OpenCode Go + `deepseek-v4.1-flash`，见本地 `window/default_config.py`，
+  该文件含 API key、已加入 `.gitignore`，不要提交），没有 `config.json` 也能直接运行；
+  首次启动会自动在 exe 同目录生成一份 `config.json`。
+- 右上角「配置」按钮可随时修改 API Base / API Key / 模型，保存到同目录 `config.json`。
+
+源码运行：
+
 ```bat
 python -m pip install -r window\requirements.txt
 copy window\config.example.json window\config.json

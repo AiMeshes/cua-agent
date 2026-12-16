@@ -33,6 +33,12 @@ def enable_dpi_awareness():
 
 
 class App:
+    DEFAULT_API_BASE = "https://opencode.ai/inference/go/openai/v1"
+    FALLBACK_MODELS = [
+        "deepseek-v4.1-flash", "kimi-k3", "glm-5.3", "qwen3.8-flash",
+        "minimax-m3", "grok-4.7", "hy4-flash", "glm-5.4",
+    ]
+
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("agent 客户端")
@@ -45,6 +51,7 @@ class App:
         self._next_tid = 1
         self._group_active = False
         self._merge_results = []
+        self._config_prompted = False
         self.sandbox_root = DEFAULT_ROOT
         self.photo = None
         self._build()
@@ -98,6 +105,9 @@ class App:
         self.status_var = tk.StringVar(value="待命")
         ttk.Label(bar, textvariable=self.status_var, foreground="#0a6").pack(
             side="left", padx=12
+        )
+        ttk.Button(bar, text="配置", width=5, command=self._open_config_dialog).pack(
+            side="right", padx=(6, 0)
         )
         self.model_var = tk.StringVar(value="")
         self.model_box = ttk.Combobox(
@@ -186,20 +196,42 @@ class App:
         except Exception as e:  # noqa: BLE001
             self.model_var.set("")
             self._log(f"[ui] 配置错误：{e}")
+            self._log(
+                "[ui] 请点击右上角「配置」填写 API Base / API Key / 模型"
+                "（或把 config.json 放到程序同目录）"
+            )
+            self.root.after(400, self._prompt_config_once)
             return
+        # 没有本地 config.json 时用的是内置默认配置：自动写出一份，便于后续切换模型/修改
+        if not os.path.isfile(CONFIG_PATH):
+            try:
+                parent = os.path.dirname(CONFIG_PATH)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+                    json.dump(cfg, f, ensure_ascii=False, indent=4)
+                self._log(f"[ui] 未找到 config.json，已使用内置默认配置并生成：{CONFIG_PATH}")
+            except Exception as e:  # noqa: BLE001
+                self._log(f"[ui] 使用内置默认配置（写入 config.json 失败：{e}）")
         threading.Thread(
             target=self._fetch_models, args=(cfg, cur), daemon=True
         ).start()
 
-    def _fetch_models(self, cfg, cur):
-        """后台从 {api_base}/models 拉取当前订阅可用的 chat 模型列表。"""
+    def _prompt_config_once(self):
+        if self._config_prompted:
+            return
+        self._config_prompted = True
+        self._open_config_dialog()
+
+    def _request_models(self, base, key):
+        """Return (model_ids, meta) for chat+tools models at {base}/models."""
         models = []
         meta = {}
         try:
             req = urllib.request.Request(
-                cfg["api_base"].rstrip("/") + "/models",
+                str(base).rstrip("/") + "/models",
                 headers={
-                    "Authorization": "Bearer " + cfg["api_key"],
+                    "Authorization": "Bearer " + str(key),
                     "User-Agent": "cua-windows/1.0",
                 },
             )
@@ -221,17 +253,136 @@ class App:
                 vision = any(str(x).startswith("image") for x in mods)
                 meta[mid] = {"vision": vision}
                 models.append(mid)
-        except Exception as e:  # noqa: BLE001
-            self.queue.put(("log", f"[ui] 获取模型列表失败，使用内置列表：{e}"))
+        except Exception:
+            pass
+        return models, meta
+
+    def _fetch_models(self, cfg, cur):
+        """后台从 {api_base}/models 拉取当前订阅可用的 chat 模型列表。"""
+        models, meta = self._request_models(cfg.get("api_base", ""), cfg.get("api_key", ""))
         if not models:
-            models = [
-                "deepseek-v4.1-flash", "kimi-k3", "glm-5.3",
-                "qwen3.8-flash", "minimax-m3", "grok-4.7",
-                "hy4-flash", "glm-5.4",
-            ]
+            self.queue.put(("log", "[ui] 获取模型列表失败，使用内置列表"))
+            for m in self.FALLBACK_MODELS:
+                meta.setdefault(m, {})
+            models = list(self.FALLBACK_MODELS)
         if cur and cur not in models:
             models.insert(0, cur)
         self.queue.put(("models", (models, meta)))
+
+    def _open_config_dialog(self):
+        """首次运行/手动配置：填写 API Base / API Key / 模型并写入 config.json。"""
+        cur_cfg = {}
+        try:
+            with open(CONFIG_PATH, encoding="utf-8") as f:
+                cur_cfg = json.load(f)
+        except Exception:
+            pass
+        dlg = tk.Toplevel(self.root)
+        dlg.title("配置模型服务")
+        dlg.transient(self.root)
+        try:
+            dlg.grab_set()
+        except Exception:
+            pass
+        dlg.resizable(False, False)
+        frm = ttk.Frame(dlg, padding=14)
+        frm.pack(fill="both", expand=True)
+
+        base_var = tk.StringVar(value=cur_cfg.get("api_base") or self.DEFAULT_API_BASE)
+        key_var = tk.StringVar(value=cur_cfg.get("api_key") or "")
+        model_var = tk.StringVar(value=cur_cfg.get("api_model") or self.FALLBACK_MODELS[0])
+
+        ttk.Label(frm, text="API Base").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Entry(frm, textvariable=base_var, width=56).grid(
+            row=0, column=1, sticky="ew", padx=(8, 0), pady=4
+        )
+        ttk.Label(frm, text="API Key").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Entry(frm, textvariable=key_var, width=56, show="*").grid(
+            row=1, column=1, sticky="ew", padx=(8, 0), pady=4
+        )
+        ttk.Label(frm, text="模型").grid(row=2, column=0, sticky="w", pady=4)
+        values = list(self.model_box.cget("values") or [])
+        if len(values) <= 1:
+            values = list(self.FALLBACK_MODELS)
+        model_box = ttk.Combobox(
+            frm, textvariable=model_var, values=values, width=54
+        )
+        model_box.grid(row=2, column=1, sticky="ew", padx=(8, 0), pady=4)
+        ttk.Label(
+            frm, text="保存位置：" + CONFIG_PATH, foreground="#666"
+        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        status_var = tk.StringVar(value="")
+        ttk.Label(frm, textvariable=status_var, foreground="#0a6").grid(
+            row=4, column=0, columnspan=2, sticky="w"
+        )
+
+        def fetch_list():
+            base = base_var.get().strip()
+            key = key_var.get().strip()
+            if not base or not key:
+                status_var.set("请先填写 API Base 和 API Key")
+                return
+            status_var.set("正在获取模型列表…")
+
+            def work():
+                models, meta = self._request_models(base, key)
+
+                def apply():
+                    if not dlg.winfo_exists():
+                        return
+                    if models:
+                        for mid, info in meta.items():
+                            self._model_meta[mid] = info
+                        model_box.configure(values=models)
+                        status_var.set(f"已获取 {len(models)} 个模型")
+                    else:
+                        status_var.set("获取失败，请检查 Base/Key 或手动输入模型 ID")
+
+                try:
+                    dlg.after(0, apply)
+                except Exception:
+                    pass
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def save():
+            base = base_var.get().strip()
+            key = key_var.get().strip()
+            model = model_var.get().strip()
+            if not base or not key or not model:
+                status_var.set("API Base / API Key / 模型 都不能为空")
+                return
+            try:
+                cfg = dict(cur_cfg)
+                cfg.update({"api_base": base, "api_key": key, "api_model": model})
+                if "execution_mode" not in cfg:
+                    cfg["execution_mode"] = "codeact"
+                parent = os.path.dirname(CONFIG_PATH)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                tmp = CONFIG_PATH + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(cfg, f, ensure_ascii=False, indent=4)
+                os.replace(tmp, CONFIG_PATH)
+            except Exception as e:  # noqa: BLE001
+                status_var.set(f"保存失败：{e}")
+                return
+            self._config_prompted = True
+            self._log(f"[ui] 配置已保存：{model} @ {base}（{CONFIG_PATH}）")
+            dlg.destroy()
+            self._load_model_label()
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=5, column=0, columnspan=2, sticky="e", pady=(10, 0))
+        ttk.Button(btns, text="获取模型列表", command=fetch_list).pack(side="left")
+        ttk.Button(btns, text="保存", command=save).pack(side="left", padx=8)
+        ttk.Button(btns, text="取消", command=dlg.destroy).pack(side="left")
+        frm.columnconfigure(1, weight=1)
+        try:
+            dlg.lift()
+            dlg.focus_force()
+        except Exception:
+            pass
 
     def _apply_models(self, payload):
         models, meta = payload
