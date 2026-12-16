@@ -93,6 +93,51 @@ def dsml_calls_to_code(calls):
     return "\n".join(lines)
 
 
+def native_tool_calls_to_code(msg):
+    """Convert native tool_calls / function_call on a reply into Python calls.
+
+    Returns (code, names); code is None when the message carries no native calls.
+    """
+    items = []
+    for tc in getattr(msg, "tool_calls", None) or []:
+        fn = getattr(tc, "function", None)
+        if fn is None and isinstance(tc, dict):
+            fn = tc.get("function") or {}
+        if isinstance(fn, dict):
+            name, raw_args = fn.get("name"), fn.get("arguments")
+        else:
+            name = getattr(fn, "name", None)
+            raw_args = getattr(fn, "arguments", None)
+        if name:
+            items.append((str(name).strip(), raw_args))
+    fc = getattr(msg, "function_call", None)
+    if not items and fc is not None:
+        if isinstance(fc, dict):
+            name, raw_args = fc.get("name"), fc.get("arguments")
+        else:
+            name = getattr(fc, "name", None)
+            raw_args = getattr(fc, "arguments", None)
+        if name:
+            items.append((str(name).strip(), raw_args))
+    if not items:
+        return None, []
+    calls = []
+    names = []
+    for name, raw_args in items:
+        if isinstance(raw_args, dict):
+            args = raw_args
+        else:
+            try:
+                args = json.loads(raw_args) if raw_args else {}
+            except Exception:
+                args = {}
+            if not isinstance(args, dict):
+                args = {}
+        calls.append({"name": name, "arguments": args})
+        names.append(name)
+    return dsml_calls_to_code(calls) or None, names
+
+
 def estimate_tokens_text(text):
     if not text:
         return 0
@@ -730,6 +775,7 @@ class LocalCodeActAgent:
         answer = ""
         status = "SUCCESS"
         malformed = 0
+        empty_replies = 0
         try:
             for step in range(1, self.max_steps + 1):
                 self._step_now = step
@@ -763,8 +809,17 @@ class LocalCodeActAgent:
                     answer, status = "已停止", "FAILED"
                     break
                 msg = resp.choices[0].message
+                finish_reason = getattr(resp.choices[0], "finish_reason", None)
                 content = (msg.content or "").strip()
                 code = extract_code_block(content)
+                if code is None:
+                    native_code, native_names = native_tool_calls_to_code(msg)
+                    if native_code:
+                        self.on_log(
+                            "[codeact] 将原生 tool_calls 转为代码执行: "
+                            + ", ".join(native_names)
+                        )
+                        code = native_code
                 if code is None and content and looks_like_tool_markup(content):
                     calls = parse_dsml_tool_calls(content)
                     if calls:
@@ -791,13 +846,28 @@ class LocalCodeActAgent:
                             break
                         continue
                     if not content:
-                        answer, status = "模型空回复", "FAILED"
+                        reason = f"finish_reason={finish_reason}" if finish_reason else "无内容"
+                        empty_replies += 1
+                        if empty_replies <= 1:
+                            self.on_log(f"[local-agent] 模型空回复（{reason}），重试一次…")
+                            messages.append({
+                                "role": "user",
+                                "content": (
+                                    "上一轮回复为空。请按 CodeAct 方式用 ```python ... ``` 代码块"
+                                    "给出可执行代码，或直接给出文本答案；不要返回空内容。"
+                                ),
+                            })
+                            continue
+                        self.on_log(f"[local-agent] 模型空回复（{reason}）")
+                        answer, status = f"模型空回复（{reason}）", "FAILED"
                     else:
                         self.on_log("[local-agent] 模型直接给出文本回答")
                         answer = content
                     break
                 malformed = 0
-                messages.append({"role": "assistant", "content": content})
+                empty_replies = 0
+                history_content = content or ("```python\n" + code + "\n```")
+                messages.append({"role": "assistant", "content": history_content})
                 self.on_log(f"[codeact] 执行代码块（{len(code.splitlines())} 行）")
                 res = runner.run(code, timeout=120)
                 kind = res.get("kind")
