@@ -43,6 +43,10 @@ def main(argv=None):
         "--model", default=None, help="覆盖 config.json 中的 api_model（切换模型）"
     )
     parser.add_argument(
+        "--mode", choices=["codeact", "tools"], default=None,
+        help="执行模式：codeact（默认，Python 代码块）或 tools（function calling）",
+    )
+    parser.add_argument(
         "--session",
         default=os.path.join(here, "memory", "session.json"),
         help="历史记忆文件路径",
@@ -63,6 +67,8 @@ def main(argv=None):
     cfg = load_config(args.config or os.path.join(here, "config.json"))
     if args.model:
         cfg["api_model"] = args.model
+    if args.mode:
+        cfg["execution_mode"] = args.mode
     sandbox = Sandbox(args.root)
     memory = SessionMemory(args.session, enabled=not args.no_memory)
     agent = WindowsAgent(
@@ -81,6 +87,12 @@ def main(argv=None):
     answer = agent.run(args.task)
     print("\n=== ANSWER ===")
     print(answer)
+    s = agent.stats
+    print(
+        f"[stats] mode={agent.execution_mode} steps={s['steps']} "
+        f"model_calls={s['model_calls']} prompt_tokens={s['prompt_tokens']} "
+        f"completion_tokens={s['completion_tokens']} total_tokens={s['total_tokens']}"
+    )
     if memory.enabled:
         print(
             f"[memory] 共 {len(memory.episodes)} 条历史记录（{args.session}）"

@@ -125,6 +125,16 @@ python -m window.cli --task "打开记事本输入一段文字"
 
 记忆是明文 JSON，可能包含任务内容；`window/memory/` 已加入 `.gitignore`。
 
+## CodeAct 执行模式（默认）
+
+- 默认 `execution_mode: "codeact"`：模型不再输出 JSON `tool_calls`，而是在回复中给出 ```python 代码块；
+  客户端在**持久化 Python 会话**中执行，变量跨轮保留，stdout 与最后一个表达式的值作为“执行结果”回传。
+- 代码块中可直接调用全部工具函数（`run_powershell`、`list_dir`、`read_file`、`write_file`、`screenshot`、`click`…、`finished(answer)`），
+  可以在一次代码块里用循环/条件一次调用多个工具并处理中间结果；工具失败抛异常，可用 try/except 捕获。
+- `finished(answer)` 立即结束任务并提交答案；单个代码块执行超过 120 秒判超时。
+- Steering / 停止在代码块中通过工具调用前的 abort 检查生效（`_RunAborted`）。
+- 原有 function calling 保留为回退：`config.json` 设 `"execution_mode": "tools"`，或 CLI 加 `--mode tools`。
+
 ## 工具
 
 | 工具 | 说明 | 是否沙箱内 |

@@ -1,10 +1,14 @@
 """Agent loop for the Windows CUA client (OpenAI-compatible function calling)."""
+import ast
 import base64
+import io
 import json
 import os
+import re
 import sys
 import threading
 import time
+import traceback
 
 from PIL import Image
 from openai import OpenAI
@@ -68,6 +72,38 @@ class _AbortFlag:
         return any(e.is_set() for e in self._events)
 
 
+class _CodeFinished(Exception):
+    """Raised by finished() inside a CodeAct block to end the task."""
+
+    def __init__(self, answer: str):
+        super().__init__("finished")
+        self.answer = answer
+
+
+class _RunAborted(Exception):
+    """Raised inside a CodeAct block when stop/steer is requested."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+_RE_CODE_BLOCK = re.compile(
+    r"```(?:python|py)?[ \t]*\n(.*?)```", re.DOTALL | re.IGNORECASE
+)
+
+
+def extract_code_block(text: str) -> str | None:
+    """Return the first fenced code block from a model reply, if any."""
+    if not text:
+        return None
+    m = _RE_CODE_BLOCK.search(text)
+    if not m:
+        return None
+    code = m.group(1)
+    return code if code.strip() else None
+
+
 class WindowsAgent:
     def __init__(
         self,
@@ -119,6 +155,15 @@ class WindowsAgent:
         self.extra_context = (steer_context or "").strip()
         self._actions = []
         self._last_tool = ""
+        mode = str(config.get("execution_mode") or "codeact").strip().lower()
+        self.execution_mode = mode if mode in ("codeact", "tools") else "codeact"
+        self.stats = {
+            "steps": 0,
+            "model_calls": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+        }
         self.transcript = []
         self.answer = ""
         self.model = config.get("api_model")
@@ -183,6 +228,29 @@ class WindowsAgent:
                 + history
                 + "\n你可以利用这些历史继续用户的后续任务；需要细节时用文件工具查看沙箱内容。\n"
             )
+        if self.execution_mode == "codeact":
+            prompt += (
+                "\n## 执行方式：CodeAct（Python 代码块）\n"
+                "你不是通过 JSON 工具调用行动，而是输出一段可执行的 Python 代码来完成任务。\n"
+                "- 每次回复用 ```python ... ``` 代码块给出要执行的代码（简单问题也可直接用文本回答）。\n"
+                "- 代码在持久化 Python 会话中执行：变量跨轮保留；stdout 与最后一个表达式的值会作为"
+                "“执行结果”返回给你。\n"
+                "- 以下函数已注入，直接调用即可（不要 import 它们）：\n"
+                "  run_powershell(command, timeout=60) -> dict   # 在沙箱执行 PowerShell，返回 {exit_code, output, timed_out, ...}\n"
+                "  list_dir(path='.') -> list\n"
+                "  read_file(path, max_chars=20000) -> str\n"
+                "  write_file(path, content, append=False) -> str\n"
+                "  make_dir(path) -> str ; delete_path(path) -> str\n"
+                "  screenshot() -> dict\n"
+                "  click(x, y, button='left', double=False) ; move_mouse(x, y, duration=0.2) ; drag(x1, y1, x2, y2, duration=0.5)\n"
+                "  type_text(text) ; press_key(key) ; hotkey(keys) ; scroll(amount)\n"
+                "  open_app(target) ; list_windows() ; activate_window(title)\n"
+                "  clipboard_get() ; clipboard_set(text) ; wait(seconds) ; screen_info()\n"
+                "  finished(answer)   # 提交最终答案并立即结束任务\n"
+                "- 可以在代码里使用循环、条件、变量和 Python 标准库，一次调用多个工具并处理结果。\n"
+                "- 工具失败会抛出异常，可用 try/except 捕获；单段代码不要写死循环，输出请 print 并保持精简。\n"
+                "- 需要提交答案时务必调用 finished(answer='...')，不要只在文本里说完成。\n"
+            )
         return prompt
 
     def _finish(self, answer: str) -> str:
@@ -203,6 +271,25 @@ class WindowsAgent:
             except Exception as e:  # noqa: BLE001
                 self.on_log(f"[memory] 保存历史失败: {e}")
         return answer
+
+    def _reset_stats(self):
+        self.stats = {
+            "steps": 0,
+            "model_calls": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+        }
+
+    def _record_usage(self, resp):
+        """Accumulate token usage reported by the model API."""
+        self.stats["model_calls"] += 1
+        u = getattr(resp, "usage", None)
+        if u is None:
+            return
+        self.stats["prompt_tokens"] += int(getattr(u, "prompt_tokens", 0) or 0)
+        self.stats["completion_tokens"] += int(getattr(u, "completion_tokens", 0) or 0)
+        self.stats["total_tokens"] += int(getattr(u, "total_tokens", 0) or 0)
 
     # ---- steering --------------------------------------------------
     def request_steer(self, text: str = ""):
@@ -315,7 +402,9 @@ class WindowsAgent:
                 fn = tc.get("function") or {}
                 args = (fn.get("arguments") or "").strip()
                 calls.append(f"{fn.get('name')}({args[:300]})")
-            out = (text + " " if text else "") + "调用: " + "; ".join(calls)
+            out = text
+            if calls:
+                out = (out + " " if out else "") + "调用: " + "; ".join(calls)
         elif role == "tool":
             out = "结果: " + (m.get("content") or "")
         else:
@@ -426,13 +515,243 @@ class WindowsAgent:
         )
         return any(k in s for k in keys)
 
-    def run(self, task: str) -> str:
+    # ---- CodeAct execution ----------------------------------------
+    def _make_codeact_namespace(self):
+        """Build the persistent Python namespace with tool functions injected."""
+
+        def call_tool(name, **kw):
+            if self.stop_event.is_set():
+                raise _RunAborted("stopped")
+            if self.steer_event.is_set():
+                raise _RunAborted("steered")
+            self._actions.append(f"{name}({str(kw)[:100]})")
+            self.used_tools.add(name)
+            if name in ("write_file", "make_dir", "delete_path") and kw.get("path"):
+                self.touched_files.add(str(kw["path"]))
+            raw = dispatch(
+                name, kw, self.sandbox, self.allow_gui,
+                stop_event=self._abort_flag,
+            )
+            try:
+                data = json.loads(raw)
+            except Exception:
+                data = {"ok": False, "error": str(raw)}
+            if not data.get("ok"):
+                raise RuntimeError(str(data.get("error") or "tool failed"))
+            res = data.get("result")
+            self._last_tool = json.dumps(res, ensure_ascii=False)[:1200]
+            return res
+
+        def finished(answer=""):
+            raise _CodeFinished(str(answer))
+
+        ns = {"__name__": "__codeact__"}
+        ns.update({
+            "run_powershell": lambda command, timeout=60: call_tool(
+                "run_powershell", command=command, timeout=timeout),
+            "list_dir": lambda path=".": call_tool("list_dir", path=path),
+            "read_file": lambda path, max_chars=20000: call_tool(
+                "read_file", path=path, max_chars=max_chars),
+            "write_file": lambda path, content, append=False: call_tool(
+                "write_file", path=path, content=content, append=append),
+            "make_dir": lambda path: call_tool("make_dir", path=path),
+            "delete_path": lambda path: call_tool("delete_path", path=path),
+            "screenshot": lambda: call_tool("screenshot"),
+            "click": lambda x, y, button="left", double=False: call_tool(
+                "click", x=x, y=y, button=button, double=double),
+            "move_mouse": lambda x, y, duration=0.2: call_tool(
+                "move_mouse", x=x, y=y, duration=duration),
+            "drag": lambda x1, y1, x2, y2, duration=0.5: call_tool(
+                "drag", x1=x1, y1=y1, x2=x2, y2=y2, duration=duration),
+            "type_text": lambda text: call_tool("type_text", text=text),
+            "press_key": lambda key: call_tool("press_key", key=key),
+            "hotkey": lambda keys: call_tool("hotkey", keys=list(keys)),
+            "scroll": lambda amount: call_tool("scroll", amount=amount),
+            "open_app": lambda target: call_tool("open_app", target=target),
+            "list_windows": lambda: call_tool("list_windows"),
+            "activate_window": lambda title: call_tool(
+                "activate_window", title=title),
+            "clipboard_get": lambda: call_tool("clipboard_get"),
+            "clipboard_set": lambda text: call_tool(
+                "clipboard_set", text=text),
+            "wait": lambda seconds: call_tool("wait", seconds=seconds),
+            "screen_info": lambda: call_tool("screen_info"),
+            "finished": finished,
+        })
+        return ns
+
+    def _exec_code(self, code: str, ns: dict, timeout: int = 120) -> dict:
+        """Execute one CodeAct block, capturing print output and last expression.
+
+        Uses a per-block `print` injected into the namespace instead of
+        contextlib.redirect_stdout (which is process-global and would capture
+        output from other threads / leak across a timed-out block).
+        """
+        result = {}
+        done = threading.Event()
+
+        def runner():
+            buf = io.StringIO()
+
+            def _capture_print(*args, sep=" ", end="\n", file=None, flush=False):
+                if file is None:
+                    buf.write(sep.join(str(a) for a in args) + end)
+
+            try:
+                tree = ast.parse(code, "<codeact>", "exec")
+                last_expr = None
+                if tree.body and isinstance(tree.body[-1], ast.Expr):
+                    last_expr = ast.Expression(tree.body[-1].value)
+                    tree.body = tree.body[:-1]
+                ns["print"] = _capture_print
+                if tree.body:
+                    exec(compile(tree, "<codeact>", "exec"), ns)
+                if last_expr is not None:
+                    value = eval(compile(last_expr, "<codeact_expr>", "eval"), ns)
+                    if value is not None:
+                        _capture_print(repr(value))
+                result["kind"] = "ok"
+                result["output"] = (buf.getvalue() or "(无输出)")[-8000:]
+            except _CodeFinished as f:
+                result["kind"] = "finished"
+                result["answer"] = f.answer
+            except _RunAborted as a:
+                result["kind"] = a.reason  # steered / stopped
+            except Exception:
+                result["kind"] = "ok"
+                result["output"] = (
+                    buf.getvalue() + "\n" + traceback.format_exc()
+                )[-8000:]
+            finally:
+                done.set()
+
+        threading.Thread(target=runner, daemon=True).start()
+        if not done.wait(timeout):
+            return {"kind": "timeout"}
+        return result
+
+    def _run_codeact(self, task: str) -> str:
         self._task = task
         self.touched_files = set()
         self.used_tools = set()
         self._has_summary = False
         self._actions = []
         self._last_tool = ""
+        self._reset_stats()
+        self.on_log(f"[agent] 沙箱: {self.sandbox.root}")
+        self.on_log(f"[agent] 模型: {self.model} | 执行模式: codeact | GUI 工具: {self.allow_gui}")
+        messages = [
+            {"role": "system", "content": self._system_prompt()},
+            {"role": "user", "content": task},
+        ]
+        self.transcript = messages
+        ns = self._make_codeact_namespace()
+        started = time.time()
+        for step in range(1, self.max_steps + 1):
+            self.stats["steps"] += 1
+            if self.stop_event.is_set():
+                self.on_log("[agent] 用户停止")
+                return self._finish("已停止")
+            if self.steer_event.is_set():
+                self.on_log("[steer] 收到新指令，原任务让出执行")
+                return self._finish_steered()
+            if time.time() - started > 15 * 60:
+                self.on_log("[agent] 超时：任务超过 15 分钟")
+                return self._finish("超时：任务超过 15 分钟")
+
+            threshold = int(self.context_limit * self.context_ratio)
+            request_messages = self._build_request(messages)
+            est = self._estimate_tokens(request_messages) + self._tool_schema_tokens()
+            self.on_context(est, self.context_limit)
+            if est > threshold:
+                self.on_log(
+                    f"[context] 估算 {est} tokens 超过阈值 {threshold}"
+                    f"（上限 {self.context_limit}），压缩较早上下文…"
+                )
+                while True:
+                    new_messages, compressed = self._compress_context(messages, task)
+                    if not compressed:
+                        break
+                    messages = new_messages
+                    self.transcript = messages
+                    request_messages = self._build_request(messages)
+                    est = self._estimate_tokens(request_messages) + self._tool_schema_tokens()
+                    self.on_context(est, self.context_limit)
+                    if est <= threshold:
+                        break
+                for cap in (4000, 1500):
+                    if est <= threshold:
+                        break
+                    messages, cut = self._truncate_tail(messages, cap)
+                    if cut:
+                        self.transcript = messages
+                        request_messages = self._build_request(messages)
+                        est = self._estimate_tokens(request_messages) + self._tool_schema_tokens()
+                        self.on_context(est, self.context_limit)
+
+            self.on_log(f"[agent] 第 {step} 步：调用模型…")
+            try:
+                resp = self.client.chat.completions.create(
+                    model=self.model,
+                    messages=request_messages,
+                    temperature=0.3,
+                    max_tokens=4096,
+                )
+                self._record_usage(resp)
+            except Exception as e:  # noqa: BLE001
+                self.on_log(f"[agent] 模型调用失败: {e}")
+                return self._finish(f"模型调用失败: {e}")
+
+            msg = resp.choices[0].message
+            if self.stop_event.is_set():
+                self.on_log("[agent] 用户停止")
+                return self._finish("已停止")
+            if self.steer_event.is_set():
+                self.on_log("[steer] 收到新指令，原任务让出执行（当前模型回复作废）")
+                return self._finish_steered()
+
+            content = (msg.content or "").strip()
+            code = extract_code_block(content)
+            if code is None:
+                if not content:
+                    self.on_log("[agent] 模型空回复")
+                    return self._finish("模型空回复")
+                self.on_log("[agent] 模型直接给出文本回答（未执行代码）")
+                return self._finish(content)
+
+            messages.append({"role": "assistant", "content": content})
+            self.on_log(f"[codeact] 执行代码块（{len(code.splitlines())} 行）")
+            res = self._exec_code(code, ns)
+            kind = res.get("kind")
+            if kind == "finished":
+                answer = str(res.get("answer", ""))
+                self.on_log(f"[agent] 完成：{answer}")
+                return self._finish(answer)
+            if kind == "steered":
+                self.on_log("[steer] 收到新指令，原任务让出执行")
+                return self._finish_steered()
+            if kind == "stopped":
+                return self._finish("已停止")
+            if kind == "timeout":
+                self.on_log("[codeact] 代码块执行超时（>120s）")
+                return self._finish("代码块执行超时（>120s），任务未完成")
+            obs = res.get("output") or "(无输出)"
+            self.on_log("[codeact] 结果: " + obs[:300].replace("\n", " | "))
+            messages.append({"role": "user", "content": "执行结果：\n" + obs})
+            self.transcript = messages
+        self.on_log(f"[agent] 达到最大步数 {self.max_steps}，任务未完成")
+        return self._finish(f"达到最大步数 {self.max_steps}，任务未完成")
+
+    def run(self, task: str) -> str:
+        if self.execution_mode == "codeact":
+            return self._run_codeact(task)
+        self._task = task
+        self.touched_files = set()
+        self.used_tools = set()
+        self._has_summary = False
+        self._actions = []
+        self._last_tool = ""
+        self._reset_stats()
         self.on_log(f"[agent] 沙箱: {self.sandbox.root}")
         self.on_log(f"[agent] 模型: {self.model} | GUI 工具: {self.allow_gui}")
         messages = [
@@ -442,6 +761,7 @@ class WindowsAgent:
         self.transcript = messages
         started = time.time()
         for step in range(1, self.max_steps + 1):
+            self.stats["steps"] += 1
             if self.stop_event.is_set():
                 self.on_log("[agent] 用户停止")
                 return self._finish("已停止")
@@ -500,6 +820,7 @@ class WindowsAgent:
                         temperature=0.3,
                         max_tokens=4096,
                     )
+                    self._record_usage(resp)
                     break
                 except Exception as e:  # noqa: BLE001
                     if not ctx_retry_used and self._is_context_error(e):
