@@ -14,6 +14,7 @@ import shutil
 import tempfile
 import time
 import traceback
+import uuid
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from glob import glob
@@ -505,7 +506,19 @@ class UITARSAgent:
     ):
         if api_key is None:
             api_key = os.getenv("VLM_API_KEY", "EMPTY")
-        self.vlm = OpenAI(base_url=api_url, api_key=api_key, timeout=180.0, max_retries=1)
+        # OpenCode Go 建议/要求：自定义 User-Agent + 稳定的 x-opencode-session
+        # （用于路由与 prompt cache；可用环境变量 OPENCODE_SESSION 固定在一次评测内复用）
+        _session_id = os.getenv("OPENCODE_SESSION") or ("ses_" + uuid.uuid4().hex[:32])
+        self.vlm = OpenAI(
+            base_url=api_url,
+            api_key=api_key,
+            timeout=180.0,
+            max_retries=1,
+            default_headers={
+                "User-Agent": "cua-agent/1.0",
+                "x-opencode-session": _session_id,
+            },
+        )
         self.model = model
         self.model_type = model_type
         self.platform = platform
