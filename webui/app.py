@@ -72,7 +72,7 @@ def run_job(job: Job):
             [{
                 "task_idx": 0,
                 "task_id": job.id,
-                "website": job.website,
+                "website": job.website or "https://example.com",
                 "task": job.task,
             }],
             f,
@@ -184,9 +184,9 @@ async def download_client():
 @app.post("/api/run")
 async def run(request: Request):
     data = await request.json()
-    task = (data.get("task") or "").strip()
-    website = (data.get("website") or "").strip() or "https://example.com"
-    if not website.startswith("http"):
+    task = (data.get("task") or data.get("query") or "").strip()
+    website = (data.get("website") or data.get("start_url") or "").strip()
+    if website and not website.startswith("http"):
         website = "https://" + website
     if not task:
         return JSONResponse({"error": "任务不能为空"}, status_code=400)
