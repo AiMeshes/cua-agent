@@ -26,6 +26,7 @@ RUNS = os.path.join(BASE, "webui_runs")
 INDEX = os.path.join(WEBUI, "index.html")
 DOWNLOADS = os.path.join(WEBUI, "downloads")
 EXE_PATH = os.path.join(DOWNLOADS, "agent-client.exe")
+MAC_DMG_PATH = os.path.join(DOWNLOADS, "agent-client-mac-arm64.dmg")
 os.makedirs(RUNS, exist_ok=True)
 os.makedirs(DOWNLOADS, exist_ok=True)
 
@@ -177,6 +178,19 @@ async def download_client():
         EXE_PATH,
         media_type="application/octet-stream",
         filename="agent-client.exe",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/download/agent-client-mac-arm64.dmg")
+async def download_client_mac():
+    """下载 macOS 客户端（dmg 放在 webui/downloads/agent-client-mac-arm64.dmg）。"""
+    if not os.path.isfile(MAC_DMG_PATH):
+        return JSONResponse({"error": "dmg not uploaded"}, status_code=404)
+    return FileResponse(
+        MAC_DMG_PATH,
+        media_type="application/x-apple-diskimage",
+        filename="agent客户端-mac-arm64.dmg",
         headers={"Cache-Control": "no-store"},
     )
 

@@ -13,6 +13,12 @@
 
 > 下载后请把 `config.json`（参考 `window/config.example.json`）放到 exe 同目录再运行。
 
+预构建的 macOS 客户端（Apple Silicon，源码与打包脚本见 `mac/`）：
+
+- dmg 直接下载：https://c-2133094690118287362.dzai.scnet.cn:58043/download/agent-client-mac-arm64.dmg
+
+> 详见 [`mac/README.md`](mac/README.md)。dmg 未做 Apple 公证，首次打开如被拦截请在“系统设置 → 隐私与安全性”中允许。
+
 ## ⚡ 你需要做什么
 
 ```
