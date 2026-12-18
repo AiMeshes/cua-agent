@@ -113,8 +113,8 @@
   <section class="card">
     <h2>新建任务</h2>
     <div class="field">
-      <label for="website">起始网址</label>
-      <input id="website" placeholder="https://example.com" value="https://example.com">
+      <label for="website">起始网址 <span style="font-weight:400;color:#6f82a6">（可选；留空则 agent 自行检索）</span></label>
+      <input id="website" placeholder="可选，如 https://example.com（留空则自行搜索）" value="">
     </div>
     <div class="field">
       <label for="task">任务描述 <span style="font-weight:400;color:#6f82a6">（Enter 开始执行，Shift+Enter 换行）</span></label>
@@ -221,7 +221,7 @@ function resetUI() {
 async function startRun() {
   const task = $("task").value.trim();
   if (!task) { $("task").focus(); return; }
-  const website = $("website").value.trim() || "https://example.com";
+  const website = $("website").value.trim() || "";
   resetUI();
   setStatus("queued", "排队中");
   try {
@@ -237,7 +237,7 @@ async function startRun() {
     appendLog("");
     appendLog("=== 新任务 ===");
     appendLog("输入：" + task);
-    appendLog("网址：" + website);
+    appendLog("网址：" + (website || "（未指定，由 agent 自行检索）"));
     $("runIdMeta").textContent = "run " + runId;
     startedAt = Date.now();
     tick = setInterval(() => {
