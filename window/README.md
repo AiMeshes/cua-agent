@@ -198,3 +198,114 @@ window\build_exe.bat
   `--no-gui` 或取消勾选；
 - 紧急停止：把鼠标移到屏幕左上角可触发 pyautogui 的 FAILSAFE，或点客户端“停止”；
 - 建议给沙箱目录单独建盘/目录，定期清理。
+
+## 语音模式（接近全双工的语音输入 / 输出）
+
+勾选界面上的「语音模式」后，客户端变为可语音对话的形态（不动模型）：
+
+- **语音输入**：麦克风 16 kHz 单声道 → Silero VAD（sherpa-onnx）端点检测 → SenseVoice 离线识别（中/英/日/韩/粤，带标点）→ 文本直接进入任务/Steering 流程（运行中说话 = 新指令打断当前任务）。
+- **语音输出**：模型最终答案经 `clean_for_tts` 去掉代码块/Markdown 后按句切分，用 **edge-tts**（`zh-CN-XiaoxiaoNeural`，在线）逐句合成并播放；网络不可用时自动回退到 Windows SAPI（Huihui，离线）。
+- **语音打断（barge-in）**：播报期间麦克风保持开启；一旦检测到用户说话（音量门限 `max(voice_echo_factor × 播报 RMS, voice_echo_floor)` 防外放回声误触发），立即停止播报并把识别文本作为新指令提交（走既有 `request_steer` 打断）。建议戴耳机；外放时可调大 `voice_echo_factor` 或取消勾选「语音打断」。
+- 「静音」按钮可手动停止播报；收到语音指令会先回一声「好的」（`voice_ack: false` 可关）。
+
+### 模型目录（voice_models，放在 exe 同级目录或在 config.json 指定）
+
+```
+voice_models/
+  vad/silero_vad.onnx                          # Silero VAD v5 (~0.6 MB)
+  sense-voice/model.int8.onnx + tokens.txt     # SenseVoice-Small int8 (~239 MB)
+```
+
+来源（hf-mirror 可下）：`csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17` 的 `model.int8.onnx`、`tokens.txt`；`silero_vad.onnx` 取 sherpa-onnx 兼容版（如 HF `R4kSo1997/sherpa-onnx-silero-vad-v5`）。
+
+### 可选配置（config.json）
+
+```json
+{
+  "voice_models_dir": "C:/path/to/voice_models",
+  "voice_tts_voice": "zh-CN-XiaoxiaoNeural",
+  "voice_tts_prefer": "edge",
+  "voice_input_device": null,
+  "voice_output_device": null,
+  "voice_barge_in": true,
+  "voice_echo_factor": 0.5,
+  "voice_echo_floor": 0.02,
+  "voice_ack": true
+}
+```
+
+说明：语音输入延迟 ≈ VAD 尾点（0.6 s 静音）+ SenseVoice 识别（短句约 0.2–0.5 s）+ 模型首 token 时间，属于"体验接近全双工"的抢答式双工（随时可插话打断），不是模型级 80 ms 时间块的全双工。新依赖见 `requirements.txt`（numpy / sounddevice / soundfile / sherpa-onnx / edge-tts）。
+
+### 终端回显与无头 CLI 语音模式
+
+- **桌面客户端**：勾选语音模式后，所有 `[voice]` 开头的行（含 `[voice] 识别：<识别文本>`、打断提示等）除写入界面「运行日志」外，**同时回显到终端 stdout**——用 `python -m window.app` 从控制台启动，或在 cmd/PowerShell 里直接运行 `agent-client.exe`（通过 `AttachConsole` 附着父控制台）即可看到；双击启动无控制台时不输出。可在 config.json 用 `"voice_echo_stdout": false` 关闭。
+- **无头 CLI 语音循环**（完全在终端里，不需要窗口）：
+
+```bat
+python -m window.cli --voice --no-gui
+:: 可选：--task "初始任务"、--voice-no-barge-in（半双工）、--max-steps N
+```
+
+  终端里会实时打印 `[voice-state]`（loading/listening/hearing/recognizing/speaking）、`[voice] 识别：<文本>`、`=== 任务 ===` / `=== ANSWER ===`；识别文本直接提交给 agent，答案自动语音播报；agent 运行中或播报中说话 = Steering 打断（旧任务作废、带进度摘要开新任务）。模型目录通过 `voice_models_dir` 配置或环境变量 `CUA_VOICE_MODELS` 指定（CLI 源码运行时需指定）。
+
+### 识别语言（voice_asr_language）
+
+SenseVoice 是中日英韩粤多语种模型，默认 `language="auto"` 会在很短的片段/低音量/噪声段上误判语种（中文被识别成日文假名，例如「点じうん」）。现在默认 **`voice_asr_language: "zh"`** 强制按中文解码；需要识别英语/日语等可在 config.json 改成 `en` / `ja` / `ko` / `yue` / `auto`。同时把 VAD `min_speech_duration` 提到 0.3 s、最短提交片段提到 0.25 s，过滤掉咳嗽/碰麦等短噪声。
+
+## 思考强度（reasoning_effort）
+
+`config.json` 可设 `"reasoning_effort": "low"`（或 `medium`/`high`；不写则不传、由服务端默认）。所有模型调用（CodeAct 主循环、tools 回退、上下文压缩摘要；网页版 `webui/local_agent.py`）都会带 `reasoning_effort` 参数。当前 `Downloads\config.json` 已设为 `low`。
+
+## Jev 决策层（System 1，与 Cline 的 CUA + Jev 同款思路）
+
+把「LLM 规划/写代码/写文本」和「Jev 做快速有界决策」分开：Jev 不生成文本，只回答 `choice` / `noul` / `score` 并给出校准概率。实现见 `window/jev.py`（`webui/jev.py` 同步一份），Windows 客户端与 SCNet 网页版 `webui/local_agent.py` 都已接入。
+
+- **jev-browser**（网页版）：`browser_jev_pick(goal)` 把当前页面可交互元素变成有界动作清单（点击/填写/滚动/返回/回车/完成），交给 Jev 选下一步；`browser_jev_act(goal, max_steps=5, text='')` 让 Jev 连续挑选并由浏览器驱动执行，停下后由 LLM 检查截图/页面确认（对应 Cline 的「Jev 点、Cline 验」）。本地协议默认把页面截图 base64 一起放进 state（JEV-27B-VL 是视觉决策模型）。
+- **jev-guard**：`run_bash` / `run_powershell` / `write_file` / `delete_path` / `browser_fill` 执行前先问 Jev（allow/block 两桶）；`P(block) >= jev_guard_threshold` 时阻止（抛 `RuntimeError`），LLM 需改用更安全的做法。Jev 不可用/报错时 **fail-open**（保持原行为）。
+- **jev-screen**：`browser_text` / `browser_read` / `fetch_url` / `web_search` 等不可信内容若疑似提示注入，结果前置 `[JEV 安全提示]` 或带 `jev_warning`。
+- **jev_decide**：CodeAct 命名空间里的通用入口 `jev_decide(kind, question, state='', options=None)`，以及 `jev_status()`。
+
+配置（`config.json`；也支持环境变量 `JEV_ENABLED` / `JEV_PROTOCOL` / `JEV_BASE_URL` / `JEV_API_KEY` / `JEV_MODEL`）：
+
+```json
+{
+  "jev_enabled": true,
+  "jev_protocol": "local",
+  "jev_base_url": "http://127.0.0.1:8000",
+  "jev_api_key": "",
+  "jev_model": "jev-latest",
+  "jev_timeout": 12,
+  "jev_guard": true,
+  "jev_guard_threshold": 0.6,
+  "jev_screen_untrusted": true,
+  "jev_screen_threshold": 0.6,
+  "jev_use_screenshot": true
+}
+```
+
+- `jev_protocol: "local"` → `POST {base}/v1/decide`（JEV-27B-VL / `serve_decide.py` 兼容）；
+- `jev_protocol: "hosted"` → `POST {base}/v1/systemone`（jevmodel.org / TypeSafe hosted Jev，`jev_base_url` 默认 `https://jevmodel.org`，`jev_model` 默认 `jev-latest`，需 `jev_api_key`）。
+- 不写 `jev_base_url` / `jev_api_key` 且未设 `jev_enabled` 时，Jev 默认关闭，逻辑与原来完全一致；连续 2 次调用失败会熔断 60 秒并自动回退。
+
+### Jev 优先模式（`jev_priority: true`，Jev 不可用时降级纯 DeepSeek）
+
+给 Windows 客户端（exe）设置 `"jev_priority": true`（或 `"agent_mode": "jev_first"`，环境变量 `CUA_AGENT_MODE=jev_first`）后，任务按以下顺序执行：
+
+1. **健康探测**：每个任务开始先向 Jev 发一个极短的 `noul` 健康检查。Jev 未启用、冷却中、超时或报错 → 立即写日志 `[jev] ... 自动降级纯 DeepSeek 模式`，本任务完全走原来的 DeepSeek CodeAct/tools 循环，不再等 Jev。
+2. **Jev 直答快路径**：任务是“是不是/对吗/可以吗”这类是/否判断，或“A还是B”“A、B、C哪个/选一个”这类单选题时，先问 Jev；置信度 ≥ `jev_min_confidence`（默认 0.6）就直接返回答案，不调用 DeepSeek。涉及操作（打开/点击/搜索/下载/写文件…）、开放问题（为什么/怎么/是什么…）或实时信息（今天/天气/价格/租金…）不做直答，直接交给 DeepSeek。
+3. **每步 Jev 路由（CodeAct）**：每执行完一段代码，先让 Jev 在候选中选下一步处理方式：`retry_hint`（上一步报错/失败 → 提示 DeepSeek 换更简单方法）、`finish`（上一步纯文本结果已足以回答问答类任务 → 直接收尾，不再调用 DeepSeek）、`deepseek_plan`（默认，交 DeepSeek 规划下一步）。`finish`/`retry_hint` 需要比 `jev_min_confidence` 高 0.15 的置信度才生效。
+4. **护栏与筛查**：`jev-guard` / `jev-screen` 照常生效，且优先于 DeepSeek 工具调用执行。
+5. **运行中降级**：Jev 任何一次调用失败或不可用 → 立即 `[jev] ... 自动降级：本任务后续纯用 DeepSeek 模式`，本任务内不再调用 Jev（护栏/筛查也跳过，即 fail-open），熔断 60 秒后下一个任务再重新探测。
+
+新增配置项（`config.json`）：
+
+```json
+{
+  "jev_priority": true,
+  "jev_min_confidence": 0.6,
+  "jev_direct_answer": true,
+  "jev_step_router": true
+}
+```
+
+离线单测：`python -m unittest tests.test_jev -v`（内置假 Jev HTTP 服务，覆盖两种协议、护栏、提示注入筛查、候选动作构建，以及 Jev 优先直答/步骤路由/不可用降级纯 DeepSeek）。

@@ -2,5 +2,19 @@
   "api_base": "https://opencode.ai/inference/go/openai/v1",
   "api_key": "oc_sk_xxx",
   "api_model": "deepseek-v4.1-flash",
-  "execution_mode": "codeact"
+  "execution_mode": "codeact",
+  "jev_enabled": false,
+  "jev_priority": false,
+  "jev_min_confidence": 0.6,
+  "jev_direct_answer": true,
+  "jev_step_router": true,
+  "jev_protocol": "local",
+  "jev_base_url": "http://127.0.0.1:8000",
+  "jev_api_key": "",
+  "jev_model": "jev-latest",
+  "jev_guard": true,
+  "jev_guard_threshold": 0.6,
+  "jev_screen_untrusted": true,
+  "jev_screen_threshold": 0.6,
+  "jev_use_screenshot": true
 }
