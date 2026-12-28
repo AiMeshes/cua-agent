@@ -10,6 +10,8 @@ import queue
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 
 from fastapi import FastAPI, Request
@@ -17,6 +19,7 @@ from fastapi.responses import (
     FileResponse,
     HTMLResponse,
     JSONResponse,
+    Response,
     StreamingResponse,
 )
 
@@ -26,6 +29,7 @@ RUNS = os.path.join(BASE, "webui_runs")
 INDEX = os.path.join(WEBUI, "index.html")
 DOWNLOADS = os.path.join(WEBUI, "downloads")
 EXE_PATH = os.path.join(DOWNLOADS, "agent-client.exe")
+MAC_DMG_PATH = os.path.join(DOWNLOADS, "agent-client-mac-arm64.dmg")
 os.makedirs(RUNS, exist_ok=True)
 os.makedirs(DOWNLOADS, exist_ok=True)
 
@@ -179,6 +183,53 @@ async def download_client():
         filename="agent-client.exe",
         headers={"Cache-Control": "no-store"},
     )
+
+
+@app.get("/download/agent-client-mac-arm64.dmg")
+async def download_client_mac():
+    """下载 macOS 客户端（dmg 放在 webui/downloads/agent-client-mac-arm64.dmg）。"""
+    if not os.path.isfile(MAC_DMG_PATH):
+        return JSONResponse({"error": "dmg not uploaded"}, status_code=404)
+    return FileResponse(
+        MAC_DMG_PATH,
+        media_type="application/x-apple-diskimage",
+        filename="agent客户端-mac-arm64.dmg",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+JEV_UPSTREAM = os.environ.get("JEV_UPSTREAM", "http://127.0.0.1:8101").rstrip("/")
+JEV_PROXY_KEY = os.environ.get("JEV_PROXY_KEY", "")
+# bypass http_proxy/http_proxy env so 127.0.0.1 upstream calls do not detour through the egress proxy
+_JEV_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+@app.api_route("/jev/{path:path}", methods=["GET", "POST"])
+async def jev_proxy(path: str, request: Request):
+    """Reverse proxy to the local Jev/Kev System One server (for the Windows client)."""
+    if JEV_PROXY_KEY:
+        auth = request.headers.get("authorization", "")
+        if auth != "Bearer " + JEV_PROXY_KEY and request.headers.get("x-jev-key") != JEV_PROXY_KEY:
+            return JSONResponse({"error": "invalid jev key"}, status_code=401)
+    body = await request.body() if request.method == "POST" else None
+    headers = {"Content-Type": request.headers.get("content-type", "application/json")}
+    qs = ("?" + request.url.query) if request.url.query else ""
+    req = urllib.request.Request(
+        f"{JEV_UPSTREAM}/{path.lstrip('/')}{qs}",
+        data=body,
+        headers=headers,
+        method=request.method,
+    )
+    try:
+        with _JEV_OPENER.open(req, timeout=90) as r:
+            content = r.read()
+            ctype = r.headers.get("Content-Type", "application/json")
+            return Response(content=content, status_code=r.status, media_type=ctype)
+    except urllib.error.HTTPError as e:
+        content = e.read()
+        return Response(content=content, status_code=e.code, media_type="application/json")
+    except Exception as e:  # noqa: BLE001
+        return JSONResponse({"error": f"jev upstream unavailable: {e}"}, status_code=502)
 
 
 @app.post("/api/run")

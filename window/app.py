@@ -54,6 +54,10 @@ class App:
         self._config_prompted = False
         self.sandbox_root = DEFAULT_ROOT
         self.photo = None
+        self.voice = None          # VoiceIO instance when 语音模式 is on
+        self._voice_ack = True     # say "好的" when a voice utterance arrives
+        self._voice_stdout = True  # echo [voice] lines to the terminal when one is attached
+        self._term = self._open_terminal()
         self._build()
         self._load_model_label()
         self.refresh_memory()
@@ -121,6 +125,26 @@ class App:
         ttk.Label(bar, textvariable=self.ctx_var, foreground="#666").pack(
             side="right", padx=8
         )
+
+        # ---- voice row -------------------------------------------------
+        vbar = ttk.Frame(self.root, padding=(12, 0, 12, 8))
+        vbar.pack(fill="x")
+        self.voice_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            vbar, text="语音模式（麦克风输入 + 语音播报；运行中说话=插话打断）",
+            variable=self.voice_var, command=self._toggle_voice,
+        ).pack(side="left")
+        self.barge_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            vbar, text="语音打断（说话即停播报，建议戴耳机）",
+            variable=self.barge_var, command=self._update_voice_opts,
+        ).pack(side="left", padx=(10, 0))
+        self.hush_btn = ttk.Button(vbar, text="静音", width=6, command=self._hush)
+        self.hush_btn.pack(side="left", padx=(10, 0))
+        self.voice_state_var = tk.StringVar(value="语音未开启")
+        ttk.Label(
+            vbar, textvariable=self.voice_state_var, foreground="#06c"
+        ).pack(side="left", padx=10)
 
         body = ttk.PanedWindow(self.root, orient="horizontal")
         body.pack(fill="both", expand=True, padx=12, pady=(0, 6))
@@ -440,16 +464,164 @@ class App:
         self.refresh_memory()
         self._log("[memory] 已清空历史记忆")
 
+    # ---- voice -------------------------------------------------------------
+    @staticmethod
+    def _open_terminal():
+        """Return a writable stdout: the launching console, or the parent terminal
+        (AttachConsole) for the windowed exe started from cmd/PowerShell."""
+        try:
+            if sys.stdout is not None:
+                return sys.stdout
+            if sys.platform == "win32":
+                import ctypes
+                if ctypes.windll.kernel32.AttachConsole(-1):
+                    return open(
+                        "CONOUT$", "w", encoding="utf-8", errors="replace", buffering=1
+                    )
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
+    def _term_write(self, text):
+        if self._term is None or not self._voice_stdout:
+            return
+        try:
+            self._term.write(str(text) + "\n")
+            self._term.flush()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _load_cfg_optional(self):
+        try:
+            return load_config(CONFIG_PATH)
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def _toggle_voice(self):
+        if self.voice_var.get():
+            self._start_voice()
+        else:
+            self._stop_voice()
+
+    def _start_voice(self):
+        if self.voice is not None:
+            return
+        try:
+            from .voice import VoiceIO, find_models_dir
+        except Exception as e:  # noqa: BLE001
+            self._log(f"[voice] 无法加载语音模块：{type(e).__name__}: {e}")
+            self.voice_var.set(False)
+            self.voice_state_var.set("语音模块不可用")
+            return
+        try:
+            cfg = self._load_cfg_optional()
+            models_dir = find_models_dir(HERE, cfg)
+            self._voice_ack = bool(cfg.get("voice_ack", True))
+            self._voice_stdout = bool(cfg.get("voice_echo_stdout", True))
+            self.voice = VoiceIO(
+                models_dir,
+                on_utterance=lambda t: self.queue.put(("voice_text", t)),
+                on_state=lambda s, d="": self.queue.put(("voice_state", (s, d))),
+                on_log=lambda m: self.queue.put(("log", "[voice] " + m)),
+                tts_voice=str(cfg.get("voice_tts_voice") or "zh-CN-XiaoxiaoNeural"),
+                tts_prefer=str(cfg.get("voice_tts_prefer") or "edge"),
+                barge_in=bool(self.barge_var.get()),
+                echo_factor=float(cfg.get("voice_echo_factor", 0.5)),
+                input_device=cfg.get("voice_input_device"),
+                output_device=cfg.get("voice_output_device"),
+                asr_language=str(cfg.get("voice_asr_language") or "zh"),
+            )
+            self.voice.start()
+            self._log(f"[voice] 语音模式已开启（模型目录：{models_dir}）")
+        except Exception as e:  # noqa: BLE001
+            self._log(f"[voice] 启动失败：{type(e).__name__}: {e}")
+            self.voice = None
+            self.voice_var.set(False)
+            self.voice_state_var.set("语音启动失败")
+
+    def _stop_voice(self):
+        v, self.voice = self.voice, None
+        if v is not None:
+            try:
+                v.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        self.voice_state_var.set("语音未开启")
+
+    def _update_voice_opts(self):
+        if self.voice is not None:
+            self.voice.barge_in = bool(self.barge_var.get())
+
+    def _hush(self):
+        if self.voice is not None:
+            self.voice.stop_speaking()
+            self._log("[voice] 已静音（停止播报）")
+
+    def _on_voice_text(self, text):
+        text = (text or "").strip()
+        if not text:
+            return
+        if self.voice is not None and self._voice_ack:
+            self.voice.speak("好的")
+        self._submit_task(text)
+
+    def _on_voice_state(self, state, detail=""):
+        labels = {
+            "loading": "⏳ 加载语音模型…",
+            "listening": "🎙 聆听中…",
+            "hearing": "👂 听到你说话…",
+            "recognizing": "📝 识别中…",
+            "speaking": "🔊 播报中…",
+            "idle": "语音待命",
+        }
+        if state == "error":
+            self.voice_state_var.set("⚠ 语音错误：" + (detail or ""))
+            self._log(f"[voice] 错误：{detail}")
+            self.voice_var.set(False)
+            self._stop_voice()
+            return
+        self.voice_state_var.set(labels.get(state, state) + (f" {detail}" if detail else ""))
+
+    def _speak_results(self, results):
+        v = self.voice
+        if v is None or not self.voice_var.get():
+            return
+        if len(results) == 1:
+            speech = (results[0].get("answer") or results[0].get("error") or "").strip()
+        else:
+            last = results[-1]
+            speech = (last.get("answer") or last.get("error") or "").strip()
+        if speech and speech not in ("（空）", "已停止"):
+            v.speak(speech)
+
+    def _on_close(self):
+        try:
+            self._stop_voice()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.stop_event.set()
+        except Exception:  # noqa: BLE001
+            pass
+        self.root.destroy()
+
+    # ---- task submission -----------------------------------------------------
     def start(self):
         task = self.task_text.get("1.0", "end").strip()
         if not task:
             messagebox.showwarning("提示", "请先填写任务")
             return
+        self.task_text.delete("1.0", "end")
+        self._submit_task(task)
+
+    def _submit_task(self, task):
+        task = (task or "").strip()
+        if not task:
+            return
         root = self.root_var.get().strip() or DEFAULT_ROOT
         gui = bool(self.gui_var.get())
         steps = int(self.steps_var.get() or 30)
         use_memory = bool(self.memory_var.get())
-        self.task_text.delete("1.0", "end")
 
         # 是否已有任务线程在跑（原任务/前一条新指令）→ 走 steering 打断
         pending = [
@@ -576,6 +748,10 @@ class App:
                     self._on_thread_done(payload)
                 elif kind == "models":
                     self._apply_models(payload)
+                elif kind == "voice_text":
+                    self._on_voice_text(payload)
+                elif kind == "voice_state":
+                    self._on_voice_state(*payload)
         except queue.Empty:
             pass
         self.root.after(120, self._drain)
@@ -616,12 +792,15 @@ class App:
         self._set_running(False)
         self.status_var.set("完成" if ok else "失败")
         self.refresh_memory()
+        self._speak_results(results)
 
     def _log(self, text):
         self.log.configure(state="normal")
         self.log.insert("end", text + "\n")
         self.log.see("end")
         self.log.configure(state="disabled")
+        if isinstance(text, str) and text.startswith("[voice]"):
+            self._term_write(text)
 
     def _clear_log(self):
         self.log.configure(state="normal")
@@ -677,7 +856,8 @@ def main():
             style.theme_use("vista")
     except Exception:
         pass
-    App(root)
+    app = App(root)
+    root.protocol("WM_DELETE_WINDOW", app._on_close)
     root.mainloop()
 
 

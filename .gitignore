@@ -23,3 +23,8 @@ window/config.json
 window/default_config.py
 window/memory/
 CUA-Sandbox/
+
+# PyInstaller 构建产物（不入库）
+build/
+dist/
+build_log.txt
