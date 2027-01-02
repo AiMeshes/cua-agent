@@ -38,6 +38,8 @@
     color:#07121d;background:linear-gradient(135deg,var(--accent),var(--accent2));
   }
   .dl-btn:hover{opacity:.9}
+  .dl-btn.dl-mac{color:var(--text);background:transparent;border:1px solid var(--line)}
+  .dl-btn.dl-mac:hover{border-color:var(--accent);opacity:1}
   .dot{width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 10px var(--ok)}
   main{max-width:1180px;margin:0 auto;padding:22px 26px 40px;display:grid;grid-template-columns:380px 1fr;gap:18px}
   .card{background:linear-gradient(180deg,var(--panel),var(--panel2));border:1px solid var(--line);border-radius:14px;padding:18px}
@@ -107,6 +109,7 @@
   </div>
   <div class="badge"><span class="dot"></span> opencode-go · deepseek-v4.1-flash</div>
   <a class="dl-btn" href="/download/agent-client.exe" download>⬇ 下载 Windows 客户端 (exe)</a>
+  <a class="dl-btn dl-mac" href="/download/agent-client-mac-arm64.dmg" download>⬇ 下载 macOS 客户端 (dmg)</a>
 </header>
 
 <main>

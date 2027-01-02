@@ -13,6 +13,12 @@ Prebuilt Windows client (CodeAct edition, source in `window/`):
 
 > Put a `config.json` (see `window/config.example.json`) next to the exe before running.
 
+Prebuilt macOS client (Apple Silicon, source and build script in `mac/`):
+
+- Direct dmg download: https://c-2133094690118287362.dzai.scnet.cn:58043/download/agent-client-mac-arm64.dmg
+
+> See [`mac/README.md`](mac/README.md). The dmg is ad-hoc signed and not notarized; if macOS blocks the first launch, allow it in System Settings → Privacy & Security.
+
 ## ⚡ What You Need to Do
 
 ```
