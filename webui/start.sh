@@ -14,6 +14,14 @@ if [ -z "${http_proxy:-}" ] && [ -f webui/proxy.env ]; then
   set +a
 fi
 
+# 本地/部署的 Jev 决策模型密钥等环境变量（不入库）
+if [ -f webui/jev.env ]; then
+  set -a
+  # shellcheck disable=SC1091
+  . webui/jev.env
+  set +a
+fi
+
 # 旧版 Jupyter 转发占用 8000 时先让位
 pkill -f "scripts/port_forward.py" 2>/dev/null || true
 # 平台重启/重复执行时，先结束旧的 web 进程，避免端口冲突

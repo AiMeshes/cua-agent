@@ -8,13 +8,14 @@
   "jev_min_confidence": 0.6,
   "jev_direct_answer": true,
   "jev_step_router": true,
-  "jev_protocol": "local",
-  "jev_base_url": "http://127.0.0.1:8000",
+  "jev_protocol": "opencode",
+  "jev_base_url": "https://opencode.ai/inference/go/systemone",
   "jev_api_key": "",
-  "jev_model": "jev-latest",
+  "jev_model": "gemini-decision-1",
+  "jev_timeout": 12,
   "jev_guard": true,
   "jev_guard_threshold": 0.6,
   "jev_screen_untrusted": true,
   "jev_screen_threshold": 0.6,
-  "jev_use_screenshot": true
+  "jev_use_screenshot": false
 }
