@@ -10,27 +10,34 @@ while a fast, cheap decision model (Jev) handles bounded, typed decisions
   - jev-screen  : flag prompt-injection attempts in untrusted web/tool output
   - jev_decide  : generic typed-decision helper exposed to the agent
 
-Two wire protocols are supported:
+Three wire protocols are supported:
 
-  local  : POST {base}/v1/decide
-           {"kind","state","question","options"?}
-           -> {"options","probabilities","choice_index","choice",...}
-           (JEV-27B-VL / any Jev-compatible serve_decide.py endpoint;
-            state may be a string or a list mixing text and {"image": data-url})
+  local    : POST {base}/v1/decide
+             {"kind","state","question","options"?}
+             -> {"options","probabilities","choice_index","choice",...}
+             (JEV-27B-VL / any Jev-compatible serve_decide.py endpoint;
+              state may be a string or a list mixing text and {"image": data-url})
 
-  hosted : POST {base}/v1/systemone  (jevmodel.org / TypeSafe hosted Jev)
-           {"model","state","questions":{"q":{"type","instructions","criteria"?}}}
-           -> {"q": {"choice"|"score"|"noul", "confidence", "probabilities", ...}}
+  hosted   : POST {base}/v1/systemone  (jevmodel.org / TypeSafe hosted Jev)
+             {"model","state","questions":{"q":{"type","instructions","criteria"?}}}
+             -> {"q": {"choice"|"score"|"noul", "confidence", "probabilities", ...}}
+
+  opencode : POST {base}/v1/systemone  (OpenCode Go System One, e.g. gemini-decision-1)
+             same request/response as hosted; default base
+             https://opencode.ai/inference/go/systemone, default model
+             gemini-decision-1, sends x-opencode-session header
 
 The same file is shipped as both window/jev.py and webui/jev.py so the
 Windows exe (PyInstaller) and the SCNet web console stay self-contained.
 
 Configuration (config.json, or JEV_* env vars):
   jev_enabled           bool   default: true if jev_base_url/jev_api_key given
-  jev_protocol          "local" | "hosted"   default: inferred from base URL
-  jev_base_url          local default http://127.0.0.1:8000 ; hosted default https://jevmodel.org
-  jev_api_key           Bearer key (hosted; optional for local)
-  jev_model             hosted model id (default "jev-latest")
+  jev_protocol          "local" | "hosted" | "opencode" (aliases opencode-go/go/systemone)
+                        default: inferred from base URL
+  jev_base_url          local default http://127.0.0.1:8000 ; hosted default https://jevmodel.org ;
+                        opencode default https://opencode.ai/inference/go/systemone
+  jev_api_key           Bearer key (hosted/opencode; optional for local)
+  jev_model             hosted model id (default "jev-latest") ; opencode default "gemini-decision-1"
   jev_timeout           seconds (default 12)
   jev_guard             bool   default true when enabled
   jev_guard_tools       list of tool names (agent-specific default when omitted)
@@ -50,11 +57,14 @@ import socket
 import ssl
 import threading
 import time
+import uuid
 from urllib.parse import urlsplit
 
 DEFAULT_LOCAL_BASE = "http://127.0.0.1:8000"
 DEFAULT_HOSTED_BASE = "https://jevmodel.org"
 DEFAULT_MODEL = "jev-latest"
+DEFAULT_OPENCODE_BASE = "https://opencode.ai/inference/go/systemone"
+DEFAULT_OPENCODE_MODEL = "gemini-decision-1"
 
 # Guard buckets (kept bilingual-friendly but labels are ASCII for stable parsing).
 GUARD_OPTIONS = [
@@ -209,6 +219,41 @@ def _short(s, n=200):
     return s if len(s) <= n else s[:n] + "…"
 
 
+def _format_http_error(status, text):
+    """Turn an HTTP error body into a readable one-line message.
+
+    OpenCode-style payloads look like {"type":"error","error":{"type":...,"message":...}}
+    or {"error":{"type":...,"message":...}}; plain text falls back to the old format.
+    """
+    raw = str(text or "").strip()
+    try:
+        j = json.loads(raw)
+    except Exception:  # noqa: BLE001
+        j = None
+    if isinstance(j, dict):
+        err = j.get("error")
+        if isinstance(err, dict):
+            etype = err.get("type") or err.get("code") or ""
+            emsg = err.get("message") or err.get("detail") or ""
+        else:
+            etype = j.get("type") or ""
+            emsg = err if isinstance(err, str) else (j.get("message") or "")
+        if isinstance(emsg, dict):
+            emsg = emsg.get("message") or json.dumps(emsg, ensure_ascii=False)
+        etype = str(etype or "").strip()
+        emsg = str(emsg or "").strip()
+        if etype == "error":
+            etype = ""
+        if etype or emsg:
+            head = f"HTTP {status}"
+            if etype:
+                head += f" {etype}"
+            if emsg:
+                return f"{head}: {_short(emsg, 300)}"
+            return head
+    return f"HTTP {status} {raw[:300]}".strip()
+
+
 
 def _connect_any(host, port, timeout, per_addr=4.0):
     """Resolve host and race every address in parallel (happy-eyeballs style).
@@ -349,16 +394,33 @@ class JevClient:
             or env.get("TYPESAFE_API_KEY")
             or ""
         ).strip()
+        if protocol in ("opencode-go", "go", "systemone"):
+            protocol = "opencode"
         if not protocol:
-            protocol = "hosted" if ("jevmodel" in base or "typesafe" in base) else "local"
-        if protocol not in ("local", "hosted"):
+            if "opencode.ai" in base:
+                protocol = "opencode"
+            elif "jevmodel" in base or "typesafe" in base:
+                protocol = "hosted"
+            else:
+                protocol = "local"
+        if protocol not in ("local", "hosted", "opencode"):
             protocol = "local"
         if not base:
-            base = DEFAULT_HOSTED_BASE if protocol == "hosted" else DEFAULT_LOCAL_BASE
+            if protocol == "opencode":
+                base = DEFAULT_OPENCODE_BASE
+            elif protocol == "hosted":
+                base = DEFAULT_HOSTED_BASE
+            else:
+                base = DEFAULT_LOCAL_BASE
         self.protocol = protocol
         self.base = base
         self.api_key = key
-        self.model = str(cfg.get("jev_model") or env.get("JEV_MODEL") or DEFAULT_MODEL).strip()
+        default_model = DEFAULT_OPENCODE_MODEL if protocol == "opencode" else DEFAULT_MODEL
+        self.model = str(cfg.get("jev_model") or env.get("JEV_MODEL") or default_model).strip()
+        self.session = (
+            str(cfg.get("opencode_session") or env.get("OPENCODE_SESSION") or "").strip()
+            or ("ses_" + uuid.uuid4().hex[:32])
+        )
         self.timeout = _as_float(cfg.get("jev_timeout") or env.get("JEV_TIMEOUT"), 12)
 
         # enabled: explicit jev_enabled wins; otherwise turn on when an endpoint/key is configured
@@ -404,7 +466,7 @@ class JevClient:
             "enabled": self.enabled,
             "protocol": self.protocol,
             "base": self.base,
-            "model": self.model if self.protocol == "hosted" else "jev-decide",
+            "model": self.model if self.protocol in ("hosted", "opencode") else "jev-decide",
             "guard": self.guard_enabled,
             "guard_threshold": self.guard_threshold,
             "screen_untrusted": self.screen_untrusted,
@@ -461,14 +523,22 @@ class JevClient:
         return tool_name in names
 
     # ------------------------------------------------------------------ HTTP
+    def _systemone_url(self):
+        base = self.base.rstrip("/")
+        if base.endswith("/v1/systemone"):
+            return base
+        return base + "/v1/systemone"
+
     def _post(self, path, payload):
-        url = self.base + path
+        url = path if path.startswith(("http://", "https://")) else self.base + path
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
             "User-Agent": "cua-agent-jev/1.0",
         }
+        if self.protocol == "opencode":
+            headers["x-opencode-session"] = self.session
         if self.api_key:
             headers["Authorization"] = "Bearer " + self.api_key
         try:
@@ -477,7 +547,7 @@ class JevClient:
             raise RuntimeError(f"无法连接 Jev ({self.base}): {e}") from e
         text = body.decode("utf-8", "replace")
         if status >= 400:
-            raise RuntimeError(f"HTTP {status} {text[:300]}".strip())
+            raise RuntimeError(_format_http_error(status, text))
         try:
             return json.loads(text)
         except Exception as e:  # noqa: BLE001
@@ -495,8 +565,8 @@ class JevClient:
             return {"ok": False, "error": f"unsupported kind: {kind}"}
         t0 = time.time()
         try:
-            if self.protocol == "hosted":
-                out = self._decide_hosted(kind, question, state, options)
+            if self.protocol in ("hosted", "opencode"):
+                out = self._decide_systemone(kind, question, state, options)
             else:
                 out = self._decide_local(kind, question, state, options)
             self.calls += 1
@@ -594,8 +664,8 @@ class JevClient:
             "raw": j,
         }
 
-    # ---- hosted protocol: POST /v1/systemone ------------------------------
-    def _decide_hosted(self, kind, question, state, options):
+    # ---- hosted / opencode protocol: POST {base}/v1/systemone --------------
+    def _decide_systemone(self, kind, question, state, options):
         if kind == "choice":
             opts = [str(o) for o in (options or [])]
             if len(opts) < 2:
@@ -609,7 +679,7 @@ class JevClient:
             ]
             q = {"type": "score", "instructions": question, "criteria": crit}
         payload = {"model": self.model, "state": state, "questions": {"q": q}}
-        j = self._post("/v1/systemone", payload)
+        j = self._post(self._systemone_url(), payload)
         if not isinstance(j, dict):
             raise RuntimeError("Jev 返回格式异常")
         if j.get("error"):

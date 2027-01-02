@@ -270,21 +270,22 @@ SenseVoice 是中日英韩粤多语种模型，默认 `language="auto"` 会在�
 ```json
 {
   "jev_enabled": true,
-  "jev_protocol": "local",
-  "jev_base_url": "http://127.0.0.1:8000",
+  "jev_protocol": "opencode",
+  "jev_base_url": "https://opencode.ai/inference/go/systemone",
   "jev_api_key": "",
-  "jev_model": "jev-latest",
+  "jev_model": "gemini-decision-1",
   "jev_timeout": 12,
   "jev_guard": true,
   "jev_guard_threshold": 0.6,
   "jev_screen_untrusted": true,
   "jev_screen_threshold": 0.6,
-  "jev_use_screenshot": true
+  "jev_use_screenshot": false
 }
 ```
 
 - `jev_protocol: "local"` → `POST {base}/v1/decide`（JEV-27B-VL / `serve_decide.py` 兼容）；
-- `jev_protocol: "hosted"` → `POST {base}/v1/systemone`（jevmodel.org / TypeSafe hosted Jev，`jev_base_url` 默认 `https://jevmodel.org`，`jev_model` 默认 `jev-latest`，需 `jev_api_key`）。
+- `jev_protocol: "hosted"` → `POST {base}/v1/systemone`（jevmodel.org / TypeSafe hosted Jev，`jev_base_url` 默认 `https://jevmodel.org`，`jev_model` 默认 `jev-latest`，需 `jev_api_key`）；
+- `jev_protocol: "opencode"`（别名 `opencode-go` / `go` / `systemone`）→ `POST {base}/v1/systemone`，即 OpenCode Go 的 System One 决策接口：默认 `jev_base_url` 为 `https://opencode.ai/inference/go/systemone`、默认 `jev_model` 为 `gemini-decision-1`（Gemini Decision 1；注意没有 `gemini-decision-v1` 这个 ID），需 `jev_api_key`（OpenCode Go key）。`jev_base_url` 含 `opencode.ai` 时自动识别为 opencode 协议；请求带 `x-opencode-session` 头（`OPENCODE_SESSION` 或自动生成 `ses_...`）；opencode 协议默认不发截图（`jev_use_screenshot` 默认 `false`）。
 - 不写 `jev_base_url` / `jev_api_key` 且未设 `jev_enabled` 时，Jev 默认关闭，逻辑与原来完全一致；连续 2 次调用失败会熔断 60 秒并自动回退。
 
 ### Jev 优先模式（`jev_priority: true`，Jev 不可用时降级纯 DeepSeek）
@@ -308,4 +309,4 @@ SenseVoice 是中日英韩粤多语种模型，默认 `language="auto"` 会在�
 }
 ```
 
-离线单测：`python -m unittest tests.test_jev -v`（内置假 Jev HTTP 服务，覆盖两种协议、护栏、提示注入筛查、候选动作构建，以及 Jev 优先直答/步骤路由/不可用降级纯 DeepSeek）。
+离线单测：`python -m unittest tests.test_jev -v`（内置假 Jev HTTP 服务，覆盖 local / hosted / opencode 协议、护栏、提示注入筛查、候选动作构建，以及 Jev 优先直答/步骤路由/不可用降级纯 DeepSeek）。

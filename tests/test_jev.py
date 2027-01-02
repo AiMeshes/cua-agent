@@ -28,6 +28,7 @@ class FakeJevHandler(BaseHTTPRequestHandler):
     force_choice_prefix = None  # make choice return the option starting with this
     force_choice_conf = 0.9
     fail_after = None        # return HTTP 500 once more than this many requests arrived
+    error_response = None    # (status, obj) returned for every request when set
 
     def log_message(self, *args):  # noqa: D401 - silence test server logs
         pass
@@ -52,8 +53,17 @@ class FakeJevHandler(BaseHTTPRequestHandler):
         n = int(self.headers.get("content-length") or 0)
         body = json.loads((self.rfile.read(n) or b"{}").decode("utf-8"))
         type(self).requests.append(
-            {"path": self.path, "auth": self.headers.get("Authorization"), "body": body}
+            {
+                "path": self.path,
+                "auth": self.headers.get("Authorization"),
+                "session": self.headers.get("x-opencode-session"),
+                "body": body,
+            }
         )
+        if type(self).error_response is not None:
+            code, obj = type(self).error_response
+            self._send(code, obj)
+            return
         if type(self).fail_after is not None and len(type(self).requests) > type(self).fail_after:
             self._send(500, {"error": "simulated outage"})
             return
@@ -171,6 +181,7 @@ class JevClientTests(unittest.TestCase):
         FakeJevHandler.force_choice_prefix = None
         FakeJevHandler.force_choice_conf = 0.9
         FakeJevHandler.fail_after = None
+        FakeJevHandler.error_response = None
 
     def _local(self, **extra):
         cfg = {
@@ -273,6 +284,148 @@ class JevClientTests(unittest.TestCase):
         res = c.noul("is it spam?", state="buy now")
         self.assertTrue(res["ok"])
         self.assertAlmostEqual(res["p_true"], 0.91, places=2)
+
+    def test_opencode_protocol_defaults_and_aliases(self):
+        c = JevClient({"jev_base_url": "https://opencode.ai/inference/go/systemone", "jev_api_key": "oc-test"})
+        self.assertEqual(c.protocol, "opencode")
+        self.assertEqual(c.base, "https://opencode.ai/inference/go/systemone")
+        self.assertEqual(c.model, "gemini-decision-1")
+        self.assertTrue(c.enabled)
+        self.assertEqual(c.status()["model"], "gemini-decision-1")
+        self.assertFalse(c.use_screenshot)
+        for alias in ("opencode", "opencode-go", "go", "systemone", "OpenCode"):
+            c2 = JevClient({"jev_protocol": alias, "jev_api_key": "oc-test"})
+            self.assertEqual(c2.protocol, "opencode", alias)
+            self.assertEqual(c2.base, "https://opencode.ai/inference/go/systemone", alias)
+            self.assertEqual(c2.model, "gemini-decision-1", alias)
+
+    def test_opencode_request_url_payload_and_session_header(self):
+        old = os.environ.get("OPENCODE_SESSION")
+        os.environ["OPENCODE_SESSION"] = "ses_test_fixed_123"
+        try:
+            c = JevClient(
+                {
+                    "jev_enabled": True,
+                    "jev_protocol": "opencode",
+                    "jev_base_url": self.base,
+                    "jev_api_key": "oc-test-key",
+                    "jev_timeout": 5,
+                }
+            )
+            res = c.choice("which one?", ["alpha", "beta"], state="pick one")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["choice"], "alpha")
+            req = FakeJevHandler.requests[-1]
+            self.assertEqual(req["path"], "/v1/systemone")
+            self.assertEqual(req["auth"], "Bearer oc-test-key")
+            self.assertEqual(req["session"], "ses_test_fixed_123")
+            self.assertEqual(req["body"]["model"], "gemini-decision-1")
+            self.assertEqual(req["body"]["state"], "pick one")
+            self.assertEqual(req["body"]["questions"]["q"]["type"], "choice")
+            noul = c.noul("is it?", state="x")
+            self.assertTrue(noul["ok"])
+            self.assertAlmostEqual(noul["p_true"], 0.91, places=2)
+            self.assertEqual(FakeJevHandler.requests[-1]["session"], "ses_test_fixed_123")
+            sc = c.score("how much?", state="x")
+            self.assertTrue(sc["ok"])
+            self.assertAlmostEqual(sc["score"], 2.0, places=3)
+            self.assertTrue(c.health_check())
+        finally:
+            if old is None:
+                os.environ.pop("OPENCODE_SESSION", None)
+            else:
+                os.environ["OPENCODE_SESSION"] = old
+
+    def test_opencode_generates_session_when_env_missing(self):
+        old = os.environ.pop("OPENCODE_SESSION", None)
+        try:
+            c = JevClient(
+                {
+                    "jev_enabled": True,
+                    "jev_protocol": "opencode",
+                    "jev_base_url": self.base,
+                    "jev_api_key": "k",
+                    "jev_timeout": 5,
+                }
+            )
+            self.assertRegex(c.session, r"^ses_[0-9a-f]{32}$")
+            c.noul("q", state="s")
+            c.noul("q", state="s")
+            sessions = [r["session"] for r in FakeJevHandler.requests[-2:]]
+            self.assertEqual(sessions[0], c.session)
+            self.assertEqual(sessions[1], c.session)
+        finally:
+            if old is not None:
+                os.environ["OPENCODE_SESSION"] = old
+
+    def test_opencode_full_systemone_base_not_duplicated(self):
+        c = JevClient(
+            {
+                "jev_enabled": True,
+                "jev_protocol": "opencode",
+                "jev_base_url": self.base + "/v1/systemone",
+                "jev_api_key": "k",
+                "jev_timeout": 5,
+            }
+        )
+        self.assertEqual(c._systemone_url(), self.base + "/v1/systemone")
+        self.assertTrue(c.noul("q", state="s")["ok"])
+        self.assertEqual(FakeJevHandler.requests[-1]["path"], "/v1/systemone")
+
+    def test_format_http_error_json_variants(self):
+        from window.jev import _format_http_error
+
+        msg = _format_http_error(
+            429,
+            json.dumps(
+                {
+                    "type": "error",
+                    "error": {
+                        "type": "GoUsageLimitError",
+                        "message": "OpenCode Go usage limit reached (5-hour, resets in 2h 10m).",
+                    },
+                }
+            ),
+        )
+        self.assertIn("HTTP 429", msg)
+        self.assertIn("GoUsageLimitError", msg)
+        self.assertIn("usage limit reached", msg)
+        msg2 = _format_http_error(
+            400, json.dumps({"error": {"type": "invalid_request_error", "message": "bad model"}})
+        )
+        self.assertEqual(msg2, "HTTP 400 invalid_request_error: bad model")
+        self.assertEqual(_format_http_error(500, "plain failure"), "HTTP 500 plain failure")
+        self.assertEqual(_format_http_error(502, ""), "HTTP 502")
+
+    def test_opencode_error_response_parsed_into_decision_error(self):
+        c = JevClient(
+            {
+                "jev_enabled": True,
+                "jev_protocol": "opencode",
+                "jev_base_url": self.base,
+                "jev_api_key": "oc-test-key",
+                "jev_timeout": 5,
+            }
+        )
+        FakeJevHandler.error_response = (
+            429,
+            {
+                "type": "error",
+                "error": {
+                    "type": "GoUsageLimitError",
+                    "message": "OpenCode Go usage limit reached (5-hour, resets in 2h 10m).",
+                },
+            },
+        )
+        for _ in range(2):  # 两次失败触发熔断
+            res = c.noul("q", state="s")
+            self.assertFalse(res["ok"])
+            self.assertIn(
+                "HTTP 429 GoUsageLimitError: OpenCode Go usage limit reached",
+                res["error"],
+            )
+            self.assertNotIn('{"type"', res["error"])
+        self.assertTrue(c.status()["cooling_down"])
 
     def test_circuit_breaker_on_connection_error(self):
         c = JevClient(
@@ -408,6 +561,7 @@ class LocalAgentIntegrationTests(unittest.TestCase):
         FakeJevHandler.force_choice_prefix = None
         FakeJevHandler.force_choice_conf = 0.9
         FakeJevHandler.fail_after = None
+        FakeJevHandler.error_response = None
 
     def _agent(self):
         from webui.local_agent import LocalCodeActAgent
@@ -489,6 +643,7 @@ class WindowsAgentJevFirstTests(unittest.TestCase):
         FakeJevHandler.force_choice_prefix = None
         FakeJevHandler.force_choice_conf = 0.9
         FakeJevHandler.fail_after = None
+        FakeJevHandler.error_response = None
 
     def _win_agent(self, cfg_extra=None, replies=("```python\nfinished('from deepseek')\n```",)):
         from window.agent import WindowsAgent
