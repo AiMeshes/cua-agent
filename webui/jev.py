@@ -219,6 +219,41 @@ def _short(s, n=200):
     return s if len(s) <= n else s[:n] + "…"
 
 
+def _format_http_error(status, text):
+    """Turn an HTTP error body into a readable one-line message.
+
+    OpenCode-style payloads look like {"type":"error","error":{"type":...,"message":...}}
+    or {"error":{"type":...,"message":...}}; plain text falls back to the old format.
+    """
+    raw = str(text or "").strip()
+    try:
+        j = json.loads(raw)
+    except Exception:  # noqa: BLE001
+        j = None
+    if isinstance(j, dict):
+        err = j.get("error")
+        if isinstance(err, dict):
+            etype = err.get("type") or err.get("code") or ""
+            emsg = err.get("message") or err.get("detail") or ""
+        else:
+            etype = j.get("type") or ""
+            emsg = err if isinstance(err, str) else (j.get("message") or "")
+        if isinstance(emsg, dict):
+            emsg = emsg.get("message") or json.dumps(emsg, ensure_ascii=False)
+        etype = str(etype or "").strip()
+        emsg = str(emsg or "").strip()
+        if etype == "error":
+            etype = ""
+        if etype or emsg:
+            head = f"HTTP {status}"
+            if etype:
+                head += f" {etype}"
+            if emsg:
+                return f"{head}: {_short(emsg, 300)}"
+            return head
+    return f"HTTP {status} {raw[:300]}".strip()
+
+
 
 def _connect_any(host, port, timeout, per_addr=4.0):
     """Resolve host and race every address in parallel (happy-eyeballs style).
@@ -512,7 +547,7 @@ class JevClient:
             raise RuntimeError(f"无法连接 Jev ({self.base}): {e}") from e
         text = body.decode("utf-8", "replace")
         if status >= 400:
-            raise RuntimeError(f"HTTP {status} {text[:300]}".strip())
+            raise RuntimeError(_format_http_error(status, text))
         try:
             return json.loads(text)
         except Exception as e:  # noqa: BLE001
