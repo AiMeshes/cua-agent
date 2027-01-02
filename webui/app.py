@@ -10,6 +10,8 @@ import queue
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 
 from fastapi import FastAPI, Request
@@ -17,6 +19,7 @@ from fastapi.responses import (
     FileResponse,
     HTMLResponse,
     JSONResponse,
+    Response,
     StreamingResponse,
 )
 
@@ -73,7 +76,7 @@ def run_job(job: Job):
             [{
                 "task_idx": 0,
                 "task_id": job.id,
-                "website": job.website,
+                "website": job.website or "https://example.com",
                 "task": job.task,
             }],
             f,
@@ -195,12 +198,46 @@ async def download_client_mac():
     )
 
 
+JEV_UPSTREAM = os.environ.get("JEV_UPSTREAM", "http://127.0.0.1:8101").rstrip("/")
+JEV_PROXY_KEY = os.environ.get("JEV_PROXY_KEY", "")
+# bypass http_proxy/http_proxy env so 127.0.0.1 upstream calls do not detour through the egress proxy
+_JEV_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+@app.api_route("/jev/{path:path}", methods=["GET", "POST"])
+async def jev_proxy(path: str, request: Request):
+    """Reverse proxy to the local Jev/Kev System One server (for the Windows client)."""
+    if JEV_PROXY_KEY:
+        auth = request.headers.get("authorization", "")
+        if auth != "Bearer " + JEV_PROXY_KEY and request.headers.get("x-jev-key") != JEV_PROXY_KEY:
+            return JSONResponse({"error": "invalid jev key"}, status_code=401)
+    body = await request.body() if request.method == "POST" else None
+    headers = {"Content-Type": request.headers.get("content-type", "application/json")}
+    qs = ("?" + request.url.query) if request.url.query else ""
+    req = urllib.request.Request(
+        f"{JEV_UPSTREAM}/{path.lstrip('/')}{qs}",
+        data=body,
+        headers=headers,
+        method=request.method,
+    )
+    try:
+        with _JEV_OPENER.open(req, timeout=90) as r:
+            content = r.read()
+            ctype = r.headers.get("Content-Type", "application/json")
+            return Response(content=content, status_code=r.status, media_type=ctype)
+    except urllib.error.HTTPError as e:
+        content = e.read()
+        return Response(content=content, status_code=e.code, media_type="application/json")
+    except Exception as e:  # noqa: BLE001
+        return JSONResponse({"error": f"jev upstream unavailable: {e}"}, status_code=502)
+
+
 @app.post("/api/run")
 async def run(request: Request):
     data = await request.json()
-    task = (data.get("task") or "").strip()
-    website = (data.get("website") or "").strip() or "https://example.com"
-    if not website.startswith("http"):
+    task = (data.get("task") or data.get("query") or "").strip()
+    website = (data.get("website") or data.get("start_url") or "").strip()
+    if website and not website.startswith("http"):
         website = "https://" + website
     if not task:
         return JSONResponse({"error": "任务不能为空"}, status_code=400)

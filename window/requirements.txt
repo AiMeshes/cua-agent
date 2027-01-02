@@ -2,3 +2,8 @@ openai
 pillow
 pyautogui
 pyperclip
+numpy
+sounddevice
+soundfile
+sherpa-onnx
+edge-tts

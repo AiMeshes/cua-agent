@@ -33,3 +33,8 @@ mac/dist/
 mac/*.spec
 mac/app.icns
 mac/app.iconset/
+
+# PyInstaller 构建产物（不入库）
+build/
+dist/
+build_log.txt

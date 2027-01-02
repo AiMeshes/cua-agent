@@ -31,3 +31,6 @@ dependencies:                # ↓↓↓ 这一层是 conda 装的（Python 本�
       - opencv-python
       - Pillow
       - requests
+      - xlrd
+      - openpyxl
+      - pypdf
